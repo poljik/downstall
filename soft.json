@@ -33,7 +33,7 @@
     "SearchPattern": "*thorium_AVX2*mini_installer*.exe",
     "DirectoryName": "other/internet/thorium",
     "SoftwareName": "thorium",
-    "DownloadUrl": "https://github.com/Alex313031/Thorium-Win/releases/latest"
+    "DownloadUrl": "https://github.com/gz83/thorium/releases/latest"
   },
   {
     "SearchPattern": "*opera*setup_x64.exe",
@@ -111,7 +111,7 @@
     "InstallArgs": "/quiet /norestart"
   },
   {
-    "SearchPattern": "*far*.x64.*.msi",
+    "SearchPattern": "Far_*_x64_*.msi",
     "DirectoryName": "soft/far",
     "SoftwareName": "far",
     "DownloadUrl": "https://github.com/FarGroup/FarManager/releases/latest",
@@ -157,10 +157,10 @@
     "SetupPattern": "AvPKISetup*.exe"
   },
   {
-    "SearchPattern": "*viber*setup*.exe",
+    "SearchPattern": "*ViberSetup*.exe",
     "DirectoryName": "other/internet/viber",
     "SoftwareName": "viber",
-    "DownloadUrl": "https://www.viber.com/ru/download/",
+    "DownloadUrl": "https://download.cdn.viber.com/desktop/windows/ViberSetup.exe",
     "InstallArgs": "/silent /auto"
   },
   {
@@ -375,12 +375,6 @@
     "DownloadUrl": "https://github.com/farag2/Sophia-Script-for-Windows/releases/latest"
   },
   {
-    "SearchPattern": "*Sophia.Script.Wrapper.*.zip",
-    "DirectoryName": "admin/sophia",
-    "SoftwareName": "sophia_script_wrapper",
-    "DownloadUrl": "https://github.com/farag2/Sophia-Script-for-Windows/releases/latest"
-  },
-  {
     "SearchPattern": "*SophiApp.zip",
     "DirectoryName": "admin/sophia",
     "SoftwareName": "sophia_app",
@@ -495,7 +489,7 @@
     "InstallArgs": "/S"
   },
   {
-    "SearchPattern": "*tsetup-x64.*.exe",
+    "SearchPattern": "td-setup-win-x64-*.exe",
     "DirectoryName": "other/internet/telegram",
     "SoftwareName": "telegram",
     "DownloadUrl": "https://github.com/telegramdesktop/tdesktop/releases/latest",

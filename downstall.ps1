@@ -63,15 +63,15 @@ begin {
       foreach ($line in (Get-Content -Path $EnvPath -Encoding UTF8)) {
         # Skip empty lines for better readability
         if ([string]::IsNullOrWhiteSpace($line)) {
-          continue 
+          continue
         }
         # Skip comments
         if ($line -match '^\s*#') {
-          continue 
+          continue
         }
         # Skip lines without assignment
         if ($line -notmatch '=') {
-          continue 
+          continue
         }
         $Name, $Value = $line -split '=', 2
         $Name = $Name.Trim()
@@ -119,7 +119,7 @@ begin {
     $ProgressPreference = 'Continue'
     if ($PSVersionTable.PSVersion.Major -ge 7) {
       try {
-        $Null = Invoke-WebRequest -Uri $Uri -OutFile $OutFile -UserAgent $Global:UserAgent -ErrorAction Stop
+        $Null = Invoke-WebRequest -Uri $Uri -OutFile $OutFile -UserAgent $Global:UserAgent -Headers @{ Referer = $Uri } -ErrorAction Stop
       }
       catch {
         throw $_
@@ -128,6 +128,7 @@ begin {
     else {
       $WebClient = [System.Net.HttpWebRequest]::Create($Uri)
       $WebClient.UserAgent = $Global:UserAgent
+      $WebClient.Referer = $Uri
       $WebClient.Timeout = 60000
       $WebClient.AllowAutoRedirect = $true
       try {
@@ -229,10 +230,12 @@ begin {
     else {
       @{}
     }
-    $CommonHeaders = @{ Referer = $DownloadUrl }
+    # Escape non-ASCII characters (e.g. Cyrillic) so the Referer header stays valid
+    $RefererUrl = try { ([uri]$DownloadUrl).AbsoluteUri } catch { $DownloadUrl }
+    $CommonHeaders = @{ Referer = $RefererUrl }
     # Attempt 1: HEAD request
     try {
-      $WebResponse = Invoke-WebRequest -Uri $DownloadUrl -Method Head -Headers $CommonHeaders -UserAgent $Global:UserAgent @SkipCheck -ErrorAction Stop
+      $WebResponse = Invoke-WebRequest -Uri $DownloadUrl -Method Head -Headers $CommonHeaders -UserAgent $Global:UserAgent @SkipCheck -TimeoutSec 30 -ErrorAction Stop
       if ($WebResponse.Headers['Content-Type'] -match 'text/html') {
         Write-Warning "Server returned HTML instead of file. Download skipped."
         return $false
@@ -252,21 +255,38 @@ begin {
       if ($StatusCode -match "^(4|5)\d\d$") {
         Write-Warning "Test-FileUpdateRequired: HEAD failed for '$($LocalFile.Name)' (HTTP $StatusCode), trying GET..."
         try {
-          # IMPORTANT: Request only 1 byte to prevent downloading the entire file into RAM
-          $GetHeaders = $CommonHeaders.Clone()
-          $GetHeaders['Range'] = "bytes=0-0"
-          $GetResponse = Invoke-WebRequest -Uri $DownloadUrl -Method Get -Headers $GetHeaders -UserAgent $Global:UserAgent @SkipCheck -MaximumRedirection 5 -ErrorAction Stop
-
-          # A successful Range request returns HTTP 206 and a Content-Range header (e.g., "bytes 0-0/1234567")
-          if ($GetResponse.Headers.'Content-Range') {
-            $NewSize = ($GetResponse.Headers.'Content-Range' -split '/')[-1]
+          if ($PSVersionTable.PSVersion.Major -ge 6) {
+            # IMPORTANT: Request only 1 byte to prevent downloading the entire file into RAM
+            $GetHeaders = $CommonHeaders.Clone()
+            $GetHeaders['Range'] = "bytes=0-0"
+            $GetResponse = Invoke-WebRequest -Uri $DownloadUrl -Method Get -Headers $GetHeaders -UserAgent $Global:UserAgent @SkipCheck -MaximumRedirection 5 -TimeoutSec 30 -ErrorAction Stop
+            # A successful Range request returns HTTP 206 and a Content-Range header (e.g., "bytes 0-0/1234567")
+            if ($GetResponse.Headers.'Content-Range') {
+              $NewSize = ($GetResponse.Headers.'Content-Range' -split '/')[-1]
+            }
+            elseif ($GetResponse.Headers.'Content-Length') {
+              $NewSize = $GetResponse.Headers.'Content-Length'
+            }
+            elseif ($GetResponse.RawContentLength -gt 1) {
+              # Server ignored Range and sent no Content-Length: use the actual body size
+              $NewSize = $GetResponse.RawContentLength
+            }
           }
-          elseif ($GetResponse.Headers.'Content-Length') {
-            $NewSize = $GetResponse.Headers.'Content-Length'
-          }
-          elseif ($GetResponse.RawContentLength -gt 1) {
-            # Server ignored Range and sent no Content-Length: use the actual body size
-            $NewSize = $GetResponse.RawContentLength
+          else {
+            # PS 5.1: Range is a restricted header, use AddRange and close the response without reading the body
+            $Req = [System.Net.HttpWebRequest]::Create($DownloadUrl)
+            $Req.UserAgent = $Global:UserAgent
+            $Req.Referer = $CommonHeaders.Referer
+            $Req.Timeout = 30000
+            $Req.AddRange(0, 0)
+            $Resp = $Req.GetResponse()
+            if ($Resp.Headers['Content-Range']) {
+              $NewSize = ($Resp.Headers['Content-Range'] -split '/')[-1]
+            }
+            elseif ($Resp.ContentLength -gt 1) {
+              $NewSize = $Resp.ContentLength
+            }
+            $Resp.Close()
           }
         }
         catch {
@@ -341,15 +361,15 @@ begin {
     try {
       if ($PSVersionTable.PSVersion.Major -ge 6) {
         try {
-          $Response = Invoke-WebRequest -Uri $DownloadUrl -Method Head @SkipCheck -UserAgent $Global:UserAgent -ErrorAction Stop
+          $Response = Invoke-WebRequest -Uri $DownloadUrl -Method Head @SkipCheck -UserAgent $Global:UserAgent -TimeoutSec 30 -ErrorAction Stop
         }
         catch {
           # Some servers (e.g. Azure DevOps API) reject HEAD with 405, fall back to GET (first byte only)
-          $Response = Invoke-WebRequest -Uri $DownloadUrl -Method Get -Headers @{ Range = "bytes=0-0" } @SkipCheck -UserAgent $Global:UserAgent -ErrorAction Stop
+          $Response = Invoke-WebRequest -Uri $DownloadUrl -Method Get -Headers @{ Range = "bytes=0-0" } @SkipCheck -UserAgent $Global:UserAgent -TimeoutSec 30 -ErrorAction Stop
         }
       }
       else {
-        $Response = Invoke-WebRequest -Uri $DownloadUrl -UseBasicParsing -UserAgent $Global:UserAgent -ErrorAction Stop
+        $Response = Invoke-WebRequest -Uri $DownloadUrl -UseBasicParsing -UserAgent $Global:UserAgent -TimeoutSec 30 -ErrorAction Stop
       }
     }
     catch {
@@ -424,7 +444,7 @@ begin {
     Push-Location -Path $SetupDirectory
     try {
       # 1. Scrape the Microsoft download page for the latest ODT link
-      $WebResult = Invoke-WebRequest -Uri $env:DOWNSTALL_OFFICE_ODT_URL -UseBasicParsing -UserAgent $Global:UserAgent
+      $WebResult = Invoke-WebRequest -Uri $env:DOWNSTALL_OFFICE_ODT_URL -UseBasicParsing -UserAgent $Global:UserAgent -TimeoutSec 30
       # Filter links to find the direct .exe download URL
       $DownloadUrl = $WebResult.Links | Where-Object { $_.href -like "*officedeploymenttool*.exe" } | Select-Object -ExpandProperty href -First 1
       if (-not $DownloadUrl) {
@@ -844,7 +864,7 @@ begin {
       switch ($Soft.SoftwareName) {
         { $_ -match "^irfanview" } {
           if (-not $IrfanViewVersion) {
-            $HtmlContent = (Invoke-WebRequest -Uri $env:DOWNSTALL_IRFANVIEW_URL -UserAgent $Global:UserAgent).Content
+            $HtmlContent = (Invoke-WebRequest -Uri $env:DOWNSTALL_IRFANVIEW_URL -UserAgent $Global:UserAgent -TimeoutSec 30).Content
             $Match = [regex]::Match($HtmlContent, "(?i)version\s*([\d\.]+)")
             if ($Match.Success) {
               $IrfanViewVersion = $Match.Groups[1].Value.Replace(".", "")
@@ -854,13 +874,13 @@ begin {
         }
         "opera" {
           $BaseUri = $env:DOWNSTALL_OPERA_URL
-          $Links = (Invoke-WebRequest -Uri $BaseUri -UseBasicParsing -UserAgent $Global:UserAgent).links.href
+          $Links = (Invoke-WebRequest -Uri $BaseUri -UseBasicParsing -UserAgent $Global:UserAgent -TimeoutSec 30).links.href
           $LatestVer = @($Links | Where-Object { $_ -match "^\d+\.\d+\.\d+\.\d+/?$" }) | Sort-Object -Property { [version]($_ -replace '/', '') } | Select-Object -Last 1
           $Soft.DownloadUrl = $Soft.DownloadUrl.Replace('#operaUrl', "$BaseUri$LatestVer" + "win/")
         }
         { $_ -match "^softethervpn" } {
           $BaseUri = $env:DOWNSTALL_SOFTETHER_URL
-          $Links = (Invoke-WebRequest -Uri $BaseUri -UseBasicParsing -UserAgent $Global:UserAgent).links.href
+          $Links = (Invoke-WebRequest -Uri $BaseUri -UseBasicParsing -UserAgent $Global:UserAgent -TimeoutSec 30).links.href
           # Filter RTM versions and sort them correctly by extracting the embedded date (YYYY.MM.DD)
           $LatestNode = @($Links | Where-Object { $_ -match "v\d+\.\d+-\d+-rtm-(\d{4}\.\d{2}\.\d{2})-tree" }) | Sort-Object -Property {
             $DateStr = [regex]::Match($_, "rtm-(\d{4}\.\d{2}\.\d{2})-tree").Groups[1].Value
@@ -903,15 +923,15 @@ begin {
         $EndIndex = $DownloadUrl.IndexOf("/", $BeginIndex)
         if ($EndIndex -eq -1) {
           $UrlDecoded = [System.Web.HttpUtility]::UrlEncode($DownloadUrl)
-          $YandexApi = Invoke-RestMethod "$($env:DOWNSTALL_YANDEX_API_URL)?public_key=$UrlDecoded&limit=200" -UserAgent $Global:UserAgent -ErrorAction SilentlyContinue
+          $YandexApi = Invoke-RestMethod "$($env:DOWNSTALL_YANDEX_API_URL)?public_key=$UrlDecoded&limit=200" -UserAgent $Global:UserAgent -TimeoutSec 30 -ErrorAction SilentlyContinue
         }
         else {
           $UrlDecoded = [System.Web.HttpUtility]::UrlEncode($DownloadUrl.Substring(0, $EndIndex))
           $YandexPath = $DownloadUrl.Substring($EndIndex)
-          $YandexApi = Invoke-RestMethod "$($env:DOWNSTALL_YANDEX_API_URL)?public_key=$UrlDecoded&path=$YandexPath&limit=200" -UserAgent $Global:UserAgent -ErrorAction SilentlyContinue
+          $YandexApi = Invoke-RestMethod "$($env:DOWNSTALL_YANDEX_API_URL)?public_key=$UrlDecoded&path=$YandexPath&limit=200" -UserAgent $Global:UserAgent -TimeoutSec 30 -ErrorAction SilentlyContinue
         }
         if ($YandexApi.type -eq "file") {
-          $DownloadLink = (Invoke-RestMethod "$($env:DOWNSTALL_YANDEX_API_DL)?public_key=$UrlDecoded" -UserAgent $Global:UserAgent).href
+          $DownloadLink = (Invoke-RestMethod "$($env:DOWNSTALL_YANDEX_API_DL)?public_key=$UrlDecoded" -UserAgent $Global:UserAgent -TimeoutSec 30).href
           $LinkFileName = [uri]::UnescapeDataString(($DownloadLink -split "filename=")[1].Split("&")[0])
         }
         else {
@@ -923,7 +943,7 @@ begin {
         }
       }
       elseif ($DownloadUrl -match "drive\.google\.com/file/d") {
-        $GoogleResponse = Invoke-WebRequest $DownloadUrl -UseBasicParsing -MaximumRedirection 0 -UserAgent $Global:UserAgent -ErrorAction SilentlyContinue
+        $GoogleResponse = Invoke-WebRequest $DownloadUrl -UseBasicParsing -MaximumRedirection 0 -UserAgent $Global:UserAgent -TimeoutSec 30 -ErrorAction SilentlyContinue
         $DriveId = ($GoogleResponse.links.href | Where-Object { $_ -match "drive\.google\.com/file/d" } | Select-Object -First 1) -split "/" | Select-Object -Last 2 | Select-Object -First 1
         $TitleMatch = [regex]::Match($GoogleResponse.Content, 'meta property="og:title" content="(.*?)"')
         if ($TitleMatch.Success) {
@@ -937,15 +957,17 @@ begin {
         $ApiUrl = "$($env:DOWNSTALL_GITHUB_API_BASE)/repos/$RepoOwner/$RepoName/releases/latest"
         $ApiHeaders = @{ Accept = "application/vnd.github.v3+json" }
         if ($env:GITHUB_TOKEN) {
-          $ApiHeaders.Add("Authorization", "token $($env:GITHUB_TOKEN)")
+          $ApiHeaders.Add("Authorization", "Bearer $($env:GITHUB_TOKEN)")
         }
-        $ReleaseData = Invoke-RestMethod -Uri $ApiUrl -Headers $ApiHeaders -ErrorAction SilentlyContinue
-        if ($ReleaseData.assets) {
-          $TargetAsset = $ReleaseData.assets | Where-Object { $_.name -like $SoftwareItem.SearchPattern } | Select-Object -First 1
-          if ($TargetAsset) {
-            $DownloadLink = $TargetAsset.browser_download_url
-            $LinkFileName = $TargetAsset.name
-          }
+        $ReleaseData = Invoke-RestMethod -Uri $ApiUrl -Headers $ApiHeaders -TimeoutSec 30 -ErrorAction SilentlyContinue
+        $TargetAsset = $ReleaseData.assets | Where-Object { $_.name -like $SoftwareItem.SearchPattern } | Select-Object -First 1
+        if ($TargetAsset) {
+          $DownloadLink = $TargetAsset.browser_download_url
+          $LinkFileName = $TargetAsset.name
+        }
+        else {
+          Write-Warning "'$($SoftwareItem.SoftwareName)': no release asset matches '$($SoftwareItem.SearchPattern)' (or GitHub API request failed)."
+          $DownloadLink = $Null
         }
       }
       else {
@@ -962,7 +984,7 @@ begin {
           @{}
         }
 
-        $WebResponse = Invoke-WebRequest -Uri $DownloadUrl -UseBasicParsing -DisableKeepAlive -UserAgent $Global:UserAgent @SkipCheck -ErrorAction SilentlyContinue
+        $WebResponse = Invoke-WebRequest -Uri $DownloadUrl -UseBasicParsing -DisableKeepAlive -UserAgent $Global:UserAgent -TimeoutSec 30 @SkipCheck -ErrorAction SilentlyContinue
         $Pattern = if ($SoftwareItem.SoftwareName -eq "imagine") {
           "*download.php?arch=x64&unicode=1&full=0&setup=1*"
         }
@@ -999,6 +1021,7 @@ begin {
         }
 
         if ($DownloadLink) {
+          # Strip query-style suffixes (e.g. "?x=1" or "&download=true") from the file name
           $LinkFileName = ($DownloadLink | Split-Path -Leaf) -replace "[?&].*$", "" -replace "%20", " "
         }
         if ($SoftwareItem.SoftwareName -eq "imagine" -and $FoundLinks.Count -gt 0) {
@@ -1015,7 +1038,7 @@ begin {
       }
 
       # Download Logic
-      if ($LinkFileName -and ($CurrentFileName -ne $LinkFileName -or (Test-FileUpdateRequired -LocalFilePath "$FilePath\$CurrentFileName" -DownloadUrl $DownloadLink))) {
+      if ($LinkFileName -and $DownloadLink -and ($CurrentFileName -ne $LinkFileName -or (Test-FileUpdateRequired -LocalFilePath "$FilePath\$CurrentFileName" -DownloadUrl $DownloadLink))) {
         Write-Warning "+$LinkFileName"
         if (-not (Test-Path $FilePath)) {
           $Null = New-Item $FilePath -ItemType Directory
