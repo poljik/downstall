@@ -1,5 +1,29 @@
 ﻿[
   {
+    "SearchPattern": "rdpWrapper.exe",
+    "DirectoryName": "soft/rdpWrapper",
+    "SoftwareName": "rdpWrapper",
+    "DownloadUrl": "https://github.com/B-CCCPcekca-HET/rdpWrapper/releases/latest"
+  },
+  {
+    "SearchPattern": "TermWrap-*.zip",
+    "DirectoryName": "portable/termWrap",
+    "SoftwareName": "termWrap",
+    "DownloadUrl": "https://github.com/llccd/TermWrap/releases/latest"
+  },
+  {
+    "SearchPattern": "winscript-portable.exe",
+    "DirectoryName": "portable/winscript",
+    "SoftwareName": "winscript",
+    "DownloadUrl": "https://github.com/flick9000/winscript/releases/latest"
+  },
+  {
+    "SearchPattern": "FreePartition-*-win-x64-self-contained.zip",
+    "DirectoryName": "portable/freePartition",
+    "SoftwareName": "freePartition",
+    "DownloadUrl": "https://github.com/rfiori/FreePartition/releases/latest"
+  },
+  {
     "SearchPattern": "AvTunProxy-latest.exe",
     "DirectoryName": "by/avtunproxy",
     "SoftwareName": "avtunproxy",
@@ -17,18 +41,6 @@
     "SoftwareName": "opera",
     "DownloadUrl": "#operaUrl",
     "InstallArgs": "/silent /startmenushortcut=1 /desktopshortcut=1 /quicklaunchshortcut=1 /launchopera=0 /pintotaskbar=1"
-  },
-  {
-    "SearchPattern": "rdpwrap.ini",
-    "DirectoryName": "soft/rdpwrap",
-    "SoftwareName": "rdpwrap_ini",
-    "DownloadUrl": "https://raw.githubusercontent.com/affinityv/INI-RDPWRAP/master/rdpwrap.ini"
-  },
-  {
-    "SearchPattern": "RDPW_Installer.exe",
-    "DirectoryName": "soft/rdpwrap_sobieski",
-    "SoftwareName": "rdpwrap_sobieski",
-    "DownloadUrl": "https://raw.githubusercontent.com/SobieskiCodes/RDPWrap/master/RDPW_Installer.exe"
   },
   {
     "SearchPattern": "ARDC*x64*.7z",
@@ -240,10 +252,10 @@
     "ExtractSingleExe": true
   },
   {
-    "SearchPattern": "Microsoft-Activation-Scripts-master.zip",
+    "SearchPattern": "MAS_AIO.cmd",
     "DirectoryName": "soft/activation",
     "SoftwareName": "mas",
-    "Comment": " new url: https://github.com/massgravel/Microsoft-Activation-Scripts/archive/refs/heads/master.zip  old url: https://github.com/massgravel/Microsoft-Activation-Scripts/releases/latest"
+    "DownloadUrl": "https://dev.azure.com/massgrave/Microsoft-Activation-Scripts/_apis/git/repositories/Microsoft-Activation-Scripts/items?path=/MAS/All-In-One-Version-KL/MAS_AIO.cmd&download=true"
   },
   {
     "SearchPattern": "v64_16.0.*.cab",
@@ -300,14 +312,6 @@
     "SoftwareName": "platelschik_eaes_rate",
     "DownloadUrl": "https://www.nalog.gov.by/software/arm-payer/",
     "SetupPattern": "reduced_rate_nds.xml"
-  },
-  {
-    "SearchPattern": "*RDPWrap*.zip",
-    "DirectoryName": "soft/rdpwrap",
-    "SoftwareName": "rdpwrap",
-    "DownloadUrl": "https://github.com/stascorp/rdpwrap/releases/latest",
-    "InstallArgs": "-i -o",
-    "SetupPattern": "*RDPWInst.exe"
   },
   {
     "SearchPattern": "*vc_redist*x86*.exe",

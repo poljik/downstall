@@ -261,8 +261,12 @@ begin {
           if ($GetResponse.Headers.'Content-Range') {
             $NewSize = ($GetResponse.Headers.'Content-Range' -split '/')[-1]
           }
-          else {
+          elseif ($GetResponse.Headers.'Content-Length') {
             $NewSize = $GetResponse.Headers.'Content-Length'
+          }
+          elseif ($GetResponse.RawContentLength -gt 1) {
+            # Server ignored Range and sent no Content-Length: use the actual body size
+            $NewSize = $GetResponse.RawContentLength
           }
         }
         catch {
@@ -336,10 +340,16 @@ begin {
     }
     try {
       if ($PSVersionTable.PSVersion.Major -ge 6) {
-        $Response = Invoke-WebRequest -Uri $DownloadUrl -Method Head @SkipCheck -UserAgent $Global:UserAgent -ErrorAction Stop
+        try {
+          $Response = Invoke-WebRequest -Uri $DownloadUrl -Method Head @SkipCheck -UserAgent $Global:UserAgent -ErrorAction Stop
+        }
+        catch {
+          # Some servers (e.g. Azure DevOps API) reject HEAD with 405, fall back to GET (first byte only)
+          $Response = Invoke-WebRequest -Uri $DownloadUrl -Method Get -Headers @{ Range = "bytes=0-0" } @SkipCheck -UserAgent $Global:UserAgent -ErrorAction Stop
+        }
       }
       else {
-        $Response = Invoke-WebRequest -Uri $DownloadUrl -UserAgent $Global:UserAgent -ErrorAction Stop
+        $Response = Invoke-WebRequest -Uri $DownloadUrl -UseBasicParsing -UserAgent $Global:UserAgent -ErrorAction Stop
       }
     }
     catch {
@@ -347,12 +357,14 @@ begin {
       return $Null
     }
     $ResolvedUrl = $Response.BaseResponse.RequestMessage.RequestUri.AbsoluteUri
-    if ($ResolvedUrl) {
-      return [string]$ResolvedUrl
+    if (-not $ResolvedUrl) {
+      $ResolvedUrl = $Response.BaseResponse.ResponseUri.AbsoluteUri
     }
-    else {
-      return [string]$Response.BaseResponse.ResponseUri.AbsoluteUri
+    if (-not $ResolvedUrl) {
+      Write-Warning "'$($SoftwareItem.SoftwareName)' - Could not resolve absolute URI."
+      return $Null
     }
+    return [string]$ResolvedUrl
   }
 
   function Invoke-Office365Setup {
@@ -987,7 +999,7 @@ begin {
         }
 
         if ($DownloadLink) {
-          $LinkFileName = ($DownloadLink | Split-Path -Leaf) -replace "\?.*$", "" -replace "%20", " "
+          $LinkFileName = ($DownloadLink | Split-Path -Leaf) -replace "[?&].*$", "" -replace "%20", " "
         }
         if ($SoftwareItem.SoftwareName -eq "imagine" -and $FoundLinks.Count -gt 0) {
           $Ver = ($FoundLinks[0] -split "version=")[1]
@@ -1021,6 +1033,9 @@ begin {
           Write-Warning "-$CurrentFileName deleted!"
           Remove-Item -Path (Join-Path $FilePath $CurrentFileName) -Force -Recurse -ErrorAction SilentlyContinue
         }
+      }
+      elseif (-not $LinkFileName) {
+        Write-Warning "'$($SoftwareItem.SoftwareName)': file name not resolved, nothing to download."
       }
     }
 
