@@ -1,5 +1,59 @@
 ﻿[
   {
+    "SearchPattern": "*RunAsTool*.zip",
+    "DirectoryName": "portable/runAsTool",
+    "SoftwareName": "runAsTool",
+    "DownloadUrl": "https://www.sordum.org/files/downloads.php?runastool",
+    "SetupPattern": "*RunAsTool_x64.exe",
+    "ExtractSingleExe": true
+  },
+  {
+    "SearchPattern": "*wub*.zip",
+    "DirectoryName": "portable/wub",
+    "SoftwareName": "wub",
+    "DownloadUrl": "https://drive.google.com/file/d/1N_XtcQHA6iSMC8YvL0_WIJ6n2AH0wePf/view?usp=sharing",
+    "SetupPattern": "*Wub_x64.exe",
+    "ExtractSingleExe": true
+  },
+  {
+    "SearchPattern": "EdgeBlock.zip",
+    "DirectoryName": "portable/edgeblock",
+    "SoftwareName": "edgeblock",
+    "DownloadUrl": "https://www.sordum.org/files/downloads.php?st-edge-block",
+    "SetupPattern": "*EdgeBlock_x64.exe",
+    "ExtractSingleExe": true
+  },
+  {
+    "SearchPattern": "*SDIOBackupDrivers*.zip",
+    "DirectoryName": "drivers/SDIOBackupDrivers",
+    "SoftwareName": "SDIOBackupDrivers",
+    "DownloadUrl": "https://www.glenn.delahoy.com/snappy-driver-installer-origin/"
+  },
+  {
+    "SearchPattern": "*SDIO_*.zip",
+    "DirectoryName": "drivers/SDIO",
+    "SoftwareName": "SDIO",
+    "DownloadUrl": "https://www.glenn.delahoy.com/snappy-driver-installer-origin/"
+  },
+  {
+    "SearchPattern": "DoNotSpy11-*-Setup.exe",
+    "DirectoryName": "soft/doNotSpy11",
+    "SoftwareName": "doNotSpy11",
+    "DownloadUrl": "https://pxc-coding.com/downloads/donotspy11/DoNotSpy11-1.3.0.0-Setup.exe"
+  },
+  {
+    "SearchPattern": "FluentCleaner-Classic-net48.zip",
+    "DirectoryName": "portable/fluentCleaner",
+    "SoftwareName": "fluentCleaner",
+    "DownloadUrl": "https://github.com/builtbybel/FluentCleaner/releases/latest"
+  },
+  {
+    "SearchPattern": "EmsisoftEmergencyKit.exe",
+    "DirectoryName": "other/antivirus/emsisoftEmergencyKit",
+    "SoftwareName": "emsisoftEmergencyKit",
+    "DownloadUrl": "https://dl.emsisoft.com/EmsisoftEmergencyKit.exe"
+  },
+  {
     "SearchPattern": "rdpWrapper.exe",
     "DirectoryName": "soft/rdpWrapper",
     "SoftwareName": "rdpWrapper",
@@ -22,6 +76,12 @@
     "DirectoryName": "portable/freePartition",
     "SoftwareName": "freePartition",
     "DownloadUrl": "https://github.com/rfiori/FreePartition/releases/latest"
+  },
+  {
+    "SearchPattern": "MangoDisk-*-windows-portable.exe",
+    "DirectoryName": "portable",
+    "SoftwareName": "mangoDisk",
+    "DownloadUrl": "https://github.com/harry0703/MangoDisk/releases/latest"
   },
   {
     "SearchPattern": "AvTunProxy-latest.exe",
@@ -217,14 +277,8 @@
     "DownloadUrl": "https://raw.githubusercontent.com/nyam1003/imagine/main/plugin/x64/Imagine_Plugin_Archive_0.0.7_x64.zip"
   },
   {
-    "SearchPattern": "*SDI_*.7z",
-    "DirectoryName": "drivers/SDI",
-    "SoftwareName": "SDI",
-    "DownloadUrl": "https://sdi-tool.org/download/"
-  },
-  {
     "SearchPattern": "AutoSettingsPS_v*.zip",
-    "DirectoryName": "admin/autosettingsps",
+    "DirectoryName": "portable/autosettingsps",
     "SoftwareName": "autoSettingsPS",
     "DownloadUrl": "https://disk.yandex.by/d/CMqvcp1F3QiaWL/Windows%2010%201809%2B"
   },
@@ -239,14 +293,14 @@
   },
   {
     "SearchPattern": "*rufus-*p.exe",
-    "DirectoryName": "admin/exe",
+    "DirectoryName": "portable/exe",
     "SoftwareName": "rufus",
     "DownloadUrl": "https://github.com/pbatard/rufus/releases/latest",
     "ExtractSingleExe": true
   },
   {
     "SearchPattern": "putty.exe",
-    "DirectoryName": "admin/exe",
+    "DirectoryName": "portable/exe",
     "SoftwareName": "putty",
     "DownloadUrl": "https://the.earth.li/~sgtatham/putty/latest/w64/putty.exe",
     "ExtractSingleExe": true
@@ -282,14 +336,6 @@
     "DirectoryName": "media/irfanview",
     "SoftwareName": "irfanview_lang_russian",
     "DownloadUrl": "https://www.irfanview.net/lang/irfanview_lang_russian.exe"
-  },
-  {
-    "SearchPattern": "EdgeBlock.zip",
-    "DirectoryName": "soft/edgeblock",
-    "SoftwareName": "edgeblock",
-    "DownloadUrl": "https://www.sordum.org/files/downloads.php?st-edge-block",
-    "SetupPattern": "*EdgeBlock_x64.exe",
-    "ExtractSingleExe": true
   },
   {
     "SearchPattern": "*АРМ*Плательщик*ЕАЭС*.exe",
@@ -358,25 +404,25 @@
   },
   {
     "SearchPattern": "*Sophia.Script.for.Windows.10.LTSC*.zip",
-    "DirectoryName": "admin/sophia",
+    "DirectoryName": "portable/sophia",
     "SoftwareName": "sophia_script_10ltsc",
     "DownloadUrl": "https://github.com/farag2/Sophia-Script-for-Windows/releases/latest"
   },
   {
     "SearchPattern": "*Sophia.Script.for.Windows.10.PowerShell.7*.zip",
-    "DirectoryName": "admin/sophia",
+    "DirectoryName": "portable/sophia",
     "SoftwareName": "sophia_script_10ps7",
     "DownloadUrl": "https://github.com/farag2/Sophia-Script-for-Windows/releases/latest"
   },
   {
     "SearchPattern": "*Sophia.Script.for.Windows.11.PowerShell.7*.zip",
-    "DirectoryName": "admin/sophia",
+    "DirectoryName": "portable/sophia",
     "SoftwareName": "sophia_script_11ps7",
     "DownloadUrl": "https://github.com/farag2/Sophia-Script-for-Windows/releases/latest"
   },
   {
     "SearchPattern": "*SophiApp.zip",
-    "DirectoryName": "admin/sophia",
+    "DirectoryName": "portable/sophia",
     "SoftwareName": "sophia_app",
     "DownloadUrl": "https://github.com/Sophia-Community/SophiApp/releases/latest"
   },

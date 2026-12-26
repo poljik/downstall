@@ -30,12 +30,10 @@ param(
 
 DynamicParam {
   $RuntimeParameterDictionary = New-Object System.Management.Automation.RuntimeDefinedParameterDictionary
-  $Files = "soft.json", "soft+.json"
-  $SoftwareSet = foreach ($File in $Files) {
+  $SoftwareSet = foreach ($File in "soft.json", "soft+.json") {
     $FilePath = Join-Path $PSScriptRoot $File
     if (Test-Path $FilePath) {
-      $Json = Get-Content $FilePath -Raw | ConvertFrom-Json
-      $Json.SoftwareName
+      (Get-Content $FilePath -Raw | ConvertFrom-Json).SoftwareName
     }
   }
 
@@ -55,59 +53,137 @@ DynamicParam {
 
 begin {
   # ==========================================
-  # ENVIRONMENT CONFIGURATION
+  # CONFIGURATION
   # ==========================================
   function Import-EnvironmentVariables {
     $EnvPath = Join-Path $PSScriptRoot ".env"
-    if (Test-Path $EnvPath) {
-      foreach ($line in (Get-Content -Path $EnvPath -Encoding UTF8)) {
-        # Skip empty lines for better readability
-        if ([string]::IsNullOrWhiteSpace($line)) {
-          continue
-        }
-        # Skip comments
-        if ($line -match '^\s*#') {
-          continue
-        }
-        # Skip lines without assignment
-        if ($line -notmatch '=') {
-          continue
-        }
-        $Name, $Value = $line -split '=', 2
-        $Name = $Name.Trim()
-        # Handle empty values explicitly
-        if ($null -eq $Value) {
-          $Value = ""
-        }
-        else {
-          $Value = $Value.Trim()
-          # Remove surrounding matching quotes only if both are present (single or double)
-          if (($value -match '^".*"$') -or ($value -match "^'.*'$")) {
-            $value = $value.Substring(1, $value.Length - 2)
-          }
-        }
-        Set-Item -Path "Env:\$Name" -Value $Value
+    if (-not (Test-Path $EnvPath)) {
+      return
+    }
+    foreach ($Line in (Get-Content -Path $EnvPath -Encoding UTF8)) {
+      # Skip blank lines, comments and lines without assignment
+      if ([string]::IsNullOrWhiteSpace($Line) -or $Line -match '^\s*#' -or $Line -notmatch '=') {
+        continue
       }
+      $Name, $Value = $Line -split '=', 2
+      $Value = $Value.Trim()
+      # Remove surrounding quotes only if both are present (single or double)
+      if ($Value -match '^(".*"|''.*'')$') {
+        $Value = $Value.Substring(1, $Value.Length - 2)
+      }
+      Set-Item -Path "Env:\$($Name.Trim())" -Value $Value
     }
   }
 
   Import-EnvironmentVariables
 
   [string[]]$InstallList = $PsBoundParameters['Install']
-  $Script:SystemArchitecture = if ([System.Environment]::Is64BitOperatingSystem) {
-    64
+
+  $Script:UserAgent = if ($env:DOWNSTALL_USER_AGENT) {
+    $env:DOWNSTALL_USER_AGENT
   }
   else {
-    86
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+  }
+  $Script:TimeoutSec = 30
+  # Certificate validation is skipped only where the original logic did so (PowerShell 6+, the parameter does not exist in 5.1)
+  $Script:SkipCertCheck = if ($PSVersionTable.PSVersion.Major -ge 6) {
+    @{ SkipCertificateCheck = $true }
+  }
+  else {
+    @{}
+  }
+  # Packages that are handled only by Invoke-PostInstall (no standard install)
+  $Script:CustomInstallOnly = @("imagine_plugin_*", "mas", "office365", "office*", "ventoy_linux", "platelschik_eaes_rate", "rdpwrap_ini")
+
+  # OS-level resolution of special folders
+  $Script:CommonPrograms = [Environment]::GetFolderPath([Environment+SpecialFolder]::CommonPrograms)
+  $Script:CommonDesktop = [Environment]::GetFolderPath([Environment+SpecialFolder]::CommonDesktopDirectory)
+  $Script:ProgramFiles = [Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFiles)
+  $Script:ProgramFilesX86 = [Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFilesX86)
+  $Script:LocalAppData = [Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
+  $Script:TempPath = [System.IO.Path]::GetTempPath()
+
+  # ==========================================
+  # GENERAL HELPERS
+  # ==========================================
+  function Format-FileSize {
+    param ([long]$Bytes)
+    if ($Bytes -ge 1GB) {
+      return "{0:N2} GB" -f ($Bytes / 1GB)
+    }
+    if ($Bytes -ge 1MB) {
+      return "{0:N2} MB" -f ($Bytes / 1MB)
+    }
+    if ($Bytes -ge 1KB) {
+      return "{0:N2} KB" -f ($Bytes / 1KB)
+    }
+    return "$Bytes bytes"
   }
 
-  $Global:UserAgent = $env:DOWNSTALL_USER_AGENT
-  if (-not $Global:UserAgent) {
-    $Global:UserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+  function Get-SafeReferer {
+    # Escapes non-ASCII characters (e.g. Cyrillic) so the Referer header stays valid
+    param ([string]$Url)
+    try {
+      return ([uri]$Url).AbsoluteUri
+    }
+    catch {
+      return $Url
+    }
+  }
+
+  function Get-HttpStatusCode {
+    param ([System.Management.Automation.ErrorRecord]$ErrorRecord)
+    $Ex = $ErrorRecord.Exception
+    if ($Ex.Response) {
+      return [int]$Ex.Response.StatusCode # PS 5.1
+    }
+    if ($Null -ne $Ex.StatusCode) {
+      return [int]$Ex.StatusCode # PS 7+
+    }
+    return $Null
+  }
+
+  function Get-PageLinks {
+    param ([string]$Uri)
+    (Invoke-WebRequest -Uri $Uri -UseBasicParsing -UserAgent $Script:UserAgent -TimeoutSec $Script:TimeoutSec).Links.href
+  }
+
+  function Test-ExecutableHeader {
+    # Returns $false only when the file is readable and does not start with the MZ magic bytes
+    param ([string]$Path)
+    try {
+      $Stream = [System.IO.File]::OpenRead($Path)
+      try {
+        $Header = New-Object Byte[] 2
+        $Read = $Stream.Read($Header, 0, 2)
+      }
+      finally {
+        $Stream.Close()
+      }
+    }
+    catch {
+      return $true
+    }
+    return ($Read -lt 2) -or ($Header[0] -eq 77 -and $Header[1] -eq 90)
+  }
+
+  function Start-Installer {
+    param ([string]$FilePath, [string]$Arguments)
+    $StartArgs = @{ FilePath = $FilePath; Wait = $true; ErrorAction = 'SilentlyContinue' }
+    # Start-Process rejects an empty ArgumentList
+    if ($Arguments) {
+      $StartArgs.ArgumentList = $Arguments
+    }
+    Start-Process @StartArgs
+  }
+
+  function Get-AdditionalDriveRoots {
+    Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Root -ne "C:\" } | Select-Object -ExpandProperty Root
   }
 
   # ==========================================
-  # HELPER FUNCTIONS
+  # DOWNLOAD FUNCTIONS
   # ==========================================
   function Start-DownloadWithProgress {
     param(
@@ -117,81 +193,56 @@ begin {
     )
     # Enable progress bar locally (active only within this function!)
     $ProgressPreference = 'Continue'
+    $Referer = Get-SafeReferer $Uri
+
     if ($PSVersionTable.PSVersion.Major -ge 7) {
-      try {
-        $Null = Invoke-WebRequest -Uri $Uri -OutFile $OutFile -UserAgent $Global:UserAgent -Headers @{ Referer = $Uri } -ErrorAction Stop
-      }
-      catch {
-        throw $_
+      $Null = Invoke-WebRequest -Uri $Uri -OutFile $OutFile -UserAgent $Script:UserAgent -Headers @{ Referer = $Referer } -ErrorAction Stop
+      return
+    }
+
+    $Request = [System.Net.HttpWebRequest]::Create($Uri)
+    $Request.UserAgent = $Script:UserAgent
+    $Request.Referer = $Referer
+    $Request.Timeout = 60000
+    $Request.AllowAutoRedirect = $true
+    $Response = $Null
+    $Stream = $Null
+    $FileStream = $Null
+    try {
+      $Response = $Request.GetResponse()
+      $TotalSize = $Response.ContentLength
+      $HasSize = $TotalSize -gt 0
+      $Stream = $Response.GetResponseStream()
+      $FileStream = [System.IO.File]::Create($OutFile)
+      $Buffer = New-Object Byte[] 65536
+      $TotalRead = 0
+      $SwTotal = [System.Diagnostics.Stopwatch]::StartNew()
+      $SwUI = [System.Diagnostics.Stopwatch]::StartNew()
+
+      while (($BytesRead = $Stream.Read($Buffer, 0, $Buffer.Length)) -gt 0) {
+        $FileStream.Write($Buffer, 0, $BytesRead)
+        $TotalRead += $BytesRead
+        # Refresh interface every 500 ms only
+        if ($SwUI.ElapsedMilliseconds -lt 500) {
+          continue
+        }
+        $Elapsed = $SwTotal.Elapsed.TotalSeconds
+        $SpeedBps = if ($Elapsed -gt 0) { $TotalRead / $Elapsed } else { 0 }
+        $Percent = if ($HasSize) { [int](($TotalRead / $TotalSize) * 100) } else { 0 }
+        $TotalMB = if ($HasSize) { "{0:N1}" -f ($TotalSize / 1MB) } else { "?" }
+        $Remaining = if ($SpeedBps -gt 0 -and $HasSize) { [int](($TotalSize - $TotalRead) / $SpeedBps) } else { -1 }
+        $Status = "{0:N1} / {1} MB ({2}%) | Speed: {3:N2} MB/s" -f ($TotalRead / 1MB), $TotalMB, $Percent, ($SpeedBps / 1MB)
+        Write-Progress -Activity "Downloading $SoftwareName" -Status $Status -PercentComplete $Percent -SecondsRemaining $Remaining
+        $SwUI.Restart()
       }
     }
-    else {
-      $WebClient = [System.Net.HttpWebRequest]::Create($Uri)
-      $WebClient.UserAgent = $Global:UserAgent
-      $WebClient.Referer = $Uri
-      $WebClient.Timeout = 60000
-      $WebClient.AllowAutoRedirect = $true
-      try {
-        $Response = $WebClient.GetResponse()
-        $TotalSize = $Response.ContentLength
-        $Stream = $Response.GetResponseStream()
-        $FileStream = [System.IO.File]::Create($OutFile)
-        $Buffer = New-Object Byte[] 65536
-        $TotalRead = 0
-        $SwTotal = [System.Diagnostics.Stopwatch]::StartNew()
-        $SwUI = [System.Diagnostics.Stopwatch]::StartNew()
-
-        while (($BytesRead = $Stream.Read($Buffer, 0, $Buffer.Length)) -gt 0) {
-          $FileStream.Write($Buffer, 0, $BytesRead)
-          $TotalRead += $BytesRead
-          # Refresh interface every 500 ms only
-          if ($SwUI.ElapsedMilliseconds -ge 500) {
-            $TotalSeconds = $SwTotal.Elapsed.TotalSeconds
-            $SpeedBps = if ($TotalSeconds -gt 0) {
-              $TotalRead / $TotalSeconds
-            }
-            else {
-              0
-            }
-            $SpeedMbs = "{0:N2}" -f ($SpeedBps / 1MB)
-            $Percent = if ($TotalSize -gt 0) {
-              [int](($TotalRead / $TotalSize) * 100)
-            }
-            else {
-              0
-            }
-            $ReadMB = "{0:N1}" -f ($TotalRead / 1MB)
-            $TotalMB = if ($TotalSize -gt 0) {
-              "{0:N1}" -f ($TotalSize / 1MB)
-            }
-            else {
-              "?"
-            }
-            $RemainingSeconds = if ($SpeedBps -gt 0 -and $TotalSize -gt 0) {
-              [int](($TotalSize - $TotalRead) / $SpeedBps)
-            }
-            else {
-              -1
-            }
-
-            Write-Progress -Activity "Downloading $SoftwareName" `
-              -Status "$ReadMB / $TotalMB MB ($Percent%) | Speed: $SpeedMbs MB/s" `
-              -PercentComplete $Percent `
-              -SecondsRemaining $RemainingSeconds
-            $SwUI.Restart()
-          }
+    finally {
+      foreach ($Item in $FileStream, $Stream, $Response) {
+        if ($Item) {
+          $Item.Close()
         }
-        $FileStream.Close()
-        $Stream.Close()
-        $Response.Close()
-        Write-Progress -Activity "Downloading $SoftwareName" -Completed
       }
-      catch {
-        if ($FileStream) {
-          $FileStream.Close()
-        }
-        throw $_
-      }
+      Write-Progress -Activity "Downloading $SoftwareName" -Completed
     }
   }
 
@@ -200,180 +251,161 @@ begin {
 
     $FoundFiles = @($Script:AllFiles | Where-Object { $_.Name -like $SearchPattern })
     if ($FoundFiles.Count -gt 0) {
-      $TargetFile = $FoundFiles[0]
-      $ResultFileName = $TargetFile.Name
-      $ResultFilePath = $TargetFile.DirectoryName
+      return @{ FilePath = $FoundFiles[0].DirectoryName; FileName = $FoundFiles[0].Name }
+    }
+    $FoundDirectories = @($Script:AllDirs | Where-Object { $_.Name -like $DirectoryName })
+    $ResultFilePath = if ($FoundDirectories.Count -gt 0) {
+      $FoundDirectories[0].FullName
     }
     else {
-      $ResultFileName = $Null
-      $FoundDirectories = @($Script:AllDirs | Where-Object { $_.Name -like $DirectoryName })
-      if ($FoundDirectories.Count -gt 0) {
-        $ResultFilePath = $FoundDirectories[0].FullName
+      Join-Path -Path $PSScriptRoot -ChildPath $DirectoryName.Replace("*", " ")
+    }
+    return @{ FilePath = $ResultFilePath; FileName = $Null }
+  }
+
+  function Get-RemoteSizeViaRange {
+    # Requests only the first byte to learn the full size without downloading the file
+    param ([string]$Url, [string]$Referer)
+    if ($PSVersionTable.PSVersion.Major -ge 6) {
+      $Skip = $Script:SkipCertCheck
+      $Response = Invoke-WebRequest -Uri $Url -Method Get -Headers @{ Referer = $Referer; Range = "bytes=0-0"; 'Accept-Encoding' = 'identity' } -UserAgent $Script:UserAgent @Skip -MaximumRedirection 5 -TimeoutSec $Script:TimeoutSec -ErrorAction Stop
+      # A successful Range request returns HTTP 206 and a Content-Range header (e.g., "bytes 0-0/1234567")
+      if ($Response.Headers.'Content-Range') {
+        return ($Response.Headers.'Content-Range' -split '/')[-1]
       }
-      else {
-        $ResultFilePath = Join-Path -Path $PSScriptRoot -ChildPath $DirectoryName.Replace("*", " ")
+      if ($Response.Headers.'Content-Length') {
+        return $Response.Headers.'Content-Length'
+      }
+      if ($Response.RawContentLength -gt 1) {
+        # Server ignored Range and sent no Content-Length: use the actual body size
+        return $Response.RawContentLength
+      }
+      return $Null
+    }
+
+    # PS 5.1: Range is a restricted header, use AddRange and close the response without reading the body
+    $Request = [System.Net.HttpWebRequest]::Create($Url)
+    $Request.UserAgent = $Script:UserAgent
+    $Request.Referer = $Referer
+    $Request.Timeout = $Script:TimeoutSec * 1000
+    $Request.AddRange(0, 0)
+    $Response = $Request.GetResponse()
+    try {
+      if ($Response.Headers['Content-Range']) {
+        return ($Response.Headers['Content-Range'] -split '/')[-1]
+      }
+      if ($Response.ContentLength -gt 1) {
+        return $Response.ContentLength
+      }
+      return $Null
+    }
+    finally {
+      $Response.Close()
+    }
+  }
+
+  function Get-RemoteFileSize {
+    # Returns the remote size in bytes, or $Null (with a warning) when the download should be skipped
+    param ([string]$Url, [string]$FileName)
+    $Referer = Get-SafeReferer $Url
+    $Skip = $Script:SkipCertCheck
+    $HeadHeaders = @{ Referer = $Referer }
+    if ($PSVersionTable.PSVersion.Major -ge 6) {
+      # Compressed responses carry no Content-Length, so ask for the identity encoding
+      $HeadHeaders['Accept-Encoding'] = 'identity'
+    }
+    $Size = $Null
+    $RangeTried = $false
+    try {
+      $Response = Invoke-WebRequest -Uri $Url -Method Head -Headers $HeadHeaders -UserAgent $Script:UserAgent @Skip -TimeoutSec $Script:TimeoutSec -ErrorAction Stop
+      if ($Response.Headers['Content-Type'] -match 'text/html') {
+        Write-Warning "Server returned HTML instead of file. Download skipped."
+        return $Null
+      }
+      $Size = $Response.Headers.'Content-Length'
+      if ([string]::IsNullOrEmpty($Size)) {
+        $Size = $Response.Headers.'x-identity-content-length'
       }
     }
-    return @{ FilePath = $ResultFilePath; FileName = $ResultFileName }
+    catch {
+      $StatusCode = Get-HttpStatusCode $_
+      # Fallback to GET with Range if HEAD is blocked (HTTP 4xx or 5xx)
+      if ($StatusCode -notmatch "^(4|5)\d\d$") {
+        # Network error (Timeout, DNS resolution failure, offline)
+        Write-Warning "Test-FileUpdateRequired: Network error for '$FileName': $($_.Exception.Message)"
+        Write-Warning "Skipping download - cannot verify file size."
+        return $Null
+      }
+      Write-Warning "Test-FileUpdateRequired: HEAD failed for '$FileName' (HTTP $StatusCode), trying GET..."
+      $RangeTried = $true
+      try {
+        $Size = Get-RemoteSizeViaRange -Url $Url -Referer $Referer
+      }
+      catch {
+        Write-Warning "Test-FileUpdateRequired: GET fallback failed: $($_.Exception.Message)"
+        return $Null
+      }
+    }
+
+    if ([string]::IsNullOrEmpty($Size) -and -not $RangeTried) {
+      # HEAD succeeded but returned no length: try a ranged GET before giving up
+      try {
+        $Size = Get-RemoteSizeViaRange -Url $Url -Referer $Referer
+      }
+      catch {
+        Write-Warning "Test-FileUpdateRequired: GET fallback failed: $($_.Exception.Message)"
+      }
+    }
+
+    if ([string]::IsNullOrEmpty($Size)) {
+      Write-Warning "Test-FileUpdateRequired: Content-Length unknown for '$FileName', skipping download."
+      return $Null
+    }
+    # IMPORTANT: Use [long] (Int64) to prevent overflow exceptions on files larger than 2GB
+    if ($Size -is [Array]) {
+      return [long]$Size[0]
+    }
+    return [long]$Size
   }
 
   function Test-FileUpdateRequired {
-    param ([String]$LocalFilePath, [String]$DownloadUrl)
-    $LocalFile = Get-Item -Path $LocalFilePath -ErrorAction SilentlyContinue
+    param ([String]$LocalFilePath, [String]$DownloadUrl, [String]$SoftwareName)
+    $LocalFile = Get-Item -LiteralPath $LocalFilePath -ErrorAction SilentlyContinue
     if (-not $LocalFile) {
       return $true
     }
-    $OldSize = $LocalFile.Length
-    $SkipCheck = if ($PSVersionTable.PSVersion.Major -ge 6) {
-      @{ SkipCertificateCheck = $true }
-    }
-    else {
-      @{}
-    }
-    # Escape non-ASCII characters (e.g. Cyrillic) so the Referer header stays valid
-    $RefererUrl = try { ([uri]$DownloadUrl).AbsoluteUri } catch { $DownloadUrl }
-    $CommonHeaders = @{ Referer = $RefererUrl }
-    # Attempt 1: HEAD request
-    try {
-      $WebResponse = Invoke-WebRequest -Uri $DownloadUrl -Method Head -Headers $CommonHeaders -UserAgent $Global:UserAgent @SkipCheck -TimeoutSec 30 -ErrorAction Stop
-      if ($WebResponse.Headers['Content-Type'] -match 'text/html') {
-        Write-Warning "Server returned HTML instead of file. Download skipped."
-        return $false
-      }
-      $NewSize = $WebResponse.Headers.'Content-Length'
-    }
-    catch {
-      $StatusCode = $Null
-      if ($_.Exception.Response) {
-        $StatusCode = [int]$_.Exception.Response.StatusCode
-      } # PS 5.1
-      elseif ($Null -ne $_.Exception.StatusCode) {
-        $StatusCode = [int]$_.Exception.StatusCode
-      } # PS 7+
-
-      # Fallback to GET with Range if HEAD is blocked (HTTP 4xx or 5xx)
-      if ($StatusCode -match "^(4|5)\d\d$") {
-        Write-Warning "Test-FileUpdateRequired: HEAD failed for '$($LocalFile.Name)' (HTTP $StatusCode), trying GET..."
-        try {
-          if ($PSVersionTable.PSVersion.Major -ge 6) {
-            # IMPORTANT: Request only 1 byte to prevent downloading the entire file into RAM
-            $GetHeaders = $CommonHeaders.Clone()
-            $GetHeaders['Range'] = "bytes=0-0"
-            $GetResponse = Invoke-WebRequest -Uri $DownloadUrl -Method Get -Headers $GetHeaders -UserAgent $Global:UserAgent @SkipCheck -MaximumRedirection 5 -TimeoutSec 30 -ErrorAction Stop
-            # A successful Range request returns HTTP 206 and a Content-Range header (e.g., "bytes 0-0/1234567")
-            if ($GetResponse.Headers.'Content-Range') {
-              $NewSize = ($GetResponse.Headers.'Content-Range' -split '/')[-1]
-            }
-            elseif ($GetResponse.Headers.'Content-Length') {
-              $NewSize = $GetResponse.Headers.'Content-Length'
-            }
-            elseif ($GetResponse.RawContentLength -gt 1) {
-              # Server ignored Range and sent no Content-Length: use the actual body size
-              $NewSize = $GetResponse.RawContentLength
-            }
-          }
-          else {
-            # PS 5.1: Range is a restricted header, use AddRange and close the response without reading the body
-            $Req = [System.Net.HttpWebRequest]::Create($DownloadUrl)
-            $Req.UserAgent = $Global:UserAgent
-            $Req.Referer = $CommonHeaders.Referer
-            $Req.Timeout = 30000
-            $Req.AddRange(0, 0)
-            $Resp = $Req.GetResponse()
-            if ($Resp.Headers['Content-Range']) {
-              $NewSize = ($Resp.Headers['Content-Range'] -split '/')[-1]
-            }
-            elseif ($Resp.ContentLength -gt 1) {
-              $NewSize = $Resp.ContentLength
-            }
-            $Resp.Close()
-          }
-        }
-        catch {
-          Write-Warning "Test-FileUpdateRequired: GET fallback failed: $($_.Exception.Message)"
-          return $false
-        }
-      }
-      else {
-        # Network error (Timeout, DNS resolution failure, offline)
-        Write-Warning "Test-FileUpdateRequired: Network error for '$($LocalFile.Name)': $($_.Exception.Message)"
-        Write-Warning "Skipping download - cannot verify file size."
-        return $false
-      }
-    }
-
-    if ([string]::IsNullOrEmpty($NewSize)) {
-      Write-Warning "Test-FileUpdateRequired: Content-Length unknown for '$($LocalFile.Name)', skipping download."
+    $RemoteSize = Get-RemoteFileSize -Url $DownloadUrl -FileName $LocalFile.Name
+    if ($Null -eq $RemoteSize) {
       return $false
     }
-
-    # IMPORTANT: Use [long] (Int64) to prevent overflow exceptions on files larger than 2GB
-    $NewSizeLong = if ($NewSize -is [Array]) {
-      [long]$NewSize[0]
-    }
-    else {
-      [long]$NewSize
-    }
-
-    if ($OldSize -ge 1GB) {
-      $FormattedOldSize = "{0:N2} GB" -f ($OldSize / 1GB)
-    }
-    elseif ($OldSize -ge 1MB) {
-      $FormattedOldSize = "{0:N2} MB" -f ($OldSize / 1MB)
-    }
-    elseif ($OldSize -ge 1KB) {
-      $FormattedOldSize = "{0:N2} KB" -f ($OldSize / 1KB)
-    }
-    else {
-      $FormattedOldSize = "$OldSize bytes"
-    }
-
-    if (($OldSize -eq $NewSizeLong) -or ($NewSizeLong -eq 0)) {
-      Write-Host "Skip download '$($LocalFile.Name)' - Sizes match ($FormattedOldSize)."
+    $LocalSize = $LocalFile.Length
+    if (($LocalSize -eq $RemoteSize) -or ($RemoteSize -eq 0)) {
+      Write-Host "Skip download '$($LocalFile.Name)' - Sizes match ($(Format-FileSize $LocalSize))."
       return $false
     }
-
-    if ($NewSizeLong -ge 1GB) {
-      $FormattedNewSizeLong = "{0:N2} GB" -f ($NewSizeLong / 1GB)
-    }
-    elseif ($NewSizeLong -ge 1MB) {
-      $FormattedNewSizeLong = "{0:N2} MB" -f ($NewSizeLong / 1MB)
-    }
-    elseif ($NewSizeLong -ge 1KB) {
-      $FormattedNewSizeLong = "{0:N2} KB" -f ($NewSizeLong / 1KB)
-    }
-    else {
-      $FormattedNewSizeLong = "$NewSizeLong bytes"
-    }
-
-    Write-Host "Size mismatch: '$($SoftwareItem.SoftwareName)' - local=$FormattedOldSize, remote=$FormattedNewSizeLong. Download required."
+    Write-Host "Size mismatch: '$SoftwareName' - local=$(Format-FileSize $LocalSize), remote=$(Format-FileSize $RemoteSize). Download required."
     return $true
   }
 
   function Get-AbsoluteUri {
-    param ([String]$DownloadUrl)
-    $SkipCheck = if ($PSVersionTable.PSVersion.Major -ge 6) {
-      @{ SkipCertificateCheck = $true }
-    }
-    else {
-      @{}
-    }
+    param ([String]$DownloadUrl, [String]$SoftwareName)
+    $Skip = $Script:SkipCertCheck
     try {
       if ($PSVersionTable.PSVersion.Major -ge 6) {
         try {
-          $Response = Invoke-WebRequest -Uri $DownloadUrl -Method Head @SkipCheck -UserAgent $Global:UserAgent -TimeoutSec 30 -ErrorAction Stop
+          $Response = Invoke-WebRequest -Uri $DownloadUrl -Method Head @Skip -UserAgent $Script:UserAgent -TimeoutSec $Script:TimeoutSec -ErrorAction Stop
         }
         catch {
           # Some servers (e.g. Azure DevOps API) reject HEAD with 405, fall back to GET (first byte only)
-          $Response = Invoke-WebRequest -Uri $DownloadUrl -Method Get -Headers @{ Range = "bytes=0-0" } @SkipCheck -UserAgent $Global:UserAgent -TimeoutSec 30 -ErrorAction Stop
+          $Response = Invoke-WebRequest -Uri $DownloadUrl -Method Get -Headers @{ Range = "bytes=0-0" } @Skip -UserAgent $Script:UserAgent -TimeoutSec $Script:TimeoutSec -ErrorAction Stop
         }
       }
       else {
-        $Response = Invoke-WebRequest -Uri $DownloadUrl -UseBasicParsing -UserAgent $Global:UserAgent -TimeoutSec 30 -ErrorAction Stop
+        $Response = Invoke-WebRequest -Uri $DownloadUrl -UseBasicParsing -UserAgent $Script:UserAgent -TimeoutSec $Script:TimeoutSec -ErrorAction Stop
       }
     }
     catch {
-      Write-Warning "'$($SoftwareItem.SoftwareName)' - Error: $($_.Exception.Message)"
+      Write-Warning "'$SoftwareName' - Error: $($_.Exception.Message)"
       return $Null
     }
     $ResolvedUrl = $Response.BaseResponse.RequestMessage.RequestUri.AbsoluteUri
@@ -381,12 +413,248 @@ begin {
       $ResolvedUrl = $Response.BaseResponse.ResponseUri.AbsoluteUri
     }
     if (-not $ResolvedUrl) {
-      Write-Warning "'$($SoftwareItem.SoftwareName)' - Could not resolve absolute URI."
+      Write-Warning "'$SoftwareName' - Could not resolve absolute URI."
       return $Null
     }
     return [string]$ResolvedUrl
   }
 
+  function ConvertTo-AbsoluteLink {
+    # A link without scheme is appended to the site root (or to the page URL if it has no slash)
+    param ([string]$Link, [string]$BaseUrl)
+    if ($Link.StartsWith("http")) {
+      return $Link
+    }
+    if ($Link.Contains("/")) {
+      if ($Link.StartsWith("/")) {
+        return $BaseUrl.Substring(0, $BaseUrl.IndexOf("/", 8)) + $Link
+      }
+      return $BaseUrl.Substring(0, $BaseUrl.IndexOf("/", 8) + 1) + $Link
+    }
+    return $BaseUrl + $Link
+  }
+
+  # ==========================================
+  # LINK RESOLVERS (return @{ Link; FileName })
+  # ==========================================
+  function Resolve-YandexDownload {
+    param ([Object]$SoftwareItem, [string]$DownloadUrl, [string]$CurrentFileName)
+    $ApiBase = "$($env:DOWNSTALL_YANDEX_API_URL)?public_key="
+    $UrlToken = "/d/"
+    $BeginIndex = $DownloadUrl.IndexOf($UrlToken) + $UrlToken.Length
+    $EndIndex = $DownloadUrl.IndexOf("/", $BeginIndex)
+    if ($EndIndex -eq -1) {
+      $PublicKey = [System.Web.HttpUtility]::UrlEncode($DownloadUrl)
+      $Api = Invoke-RestMethod "$ApiBase$PublicKey&limit=200" -UserAgent $Script:UserAgent -TimeoutSec $Script:TimeoutSec -ErrorAction SilentlyContinue
+    }
+    else {
+      $PublicKey = [System.Web.HttpUtility]::UrlEncode($DownloadUrl.Substring(0, $EndIndex))
+      $YandexPath = $DownloadUrl.Substring($EndIndex)
+      $Api = Invoke-RestMethod "$ApiBase$PublicKey&path=$YandexPath&limit=200" -UserAgent $Script:UserAgent -TimeoutSec $Script:TimeoutSec -ErrorAction SilentlyContinue
+    }
+
+    if ($Api.type -eq "file") {
+      $Link = (Invoke-RestMethod "$($env:DOWNSTALL_YANDEX_API_DL)?public_key=$PublicKey" -UserAgent $Script:UserAgent -TimeoutSec $Script:TimeoutSec).href
+      $FileName = [uri]::UnescapeDataString(($Link -split "filename=")[1].Split("&")[0])
+      return @{ Link = $Link; FileName = $FileName }
+    }
+    $LatestItem = $Api._embedded.items | Where-Object { $_.name -like $SoftwareItem.SearchPattern } | Sort-Object -Property created | Select-Object -Last 1
+    if ($LatestItem) {
+      return @{ Link = $LatestItem.file; FileName = $LatestItem.name }
+    }
+    return @{ Link = $DownloadUrl; FileName = $CurrentFileName }
+  }
+
+  function Resolve-GoogleDriveDownload {
+    param ([string]$DownloadUrl, [string]$CurrentFileName)
+    $Response = Invoke-WebRequest $DownloadUrl -UseBasicParsing -MaximumRedirection 0 -UserAgent $Script:UserAgent -TimeoutSec $Script:TimeoutSec -ErrorAction SilentlyContinue
+    $DriveId = ($Response.Links.href | Where-Object { $_ -match "drive\.google\.com/file/d" } | Select-Object -First 1) -split "/" | Select-Object -Last 2 | Select-Object -First 1
+    $FileName = $CurrentFileName
+    $TitleMatch = [regex]::Match($Response.Content, 'meta property="og:title" content="(.*?)"')
+    if ($TitleMatch.Success) {
+      $FileName = $TitleMatch.Groups[1].Value
+    }
+    return @{ Link = "$($env:DOWNSTALL_GOOGLE_DRIVE_API)$DriveId"; FileName = $FileName }
+  }
+
+  function Resolve-GitHubDownload {
+    param ([Object]$SoftwareItem, [string]$RepoOwner, [string]$RepoName, [string]$CurrentFileName)
+    $ApiUrl = "$($env:DOWNSTALL_GITHUB_API_BASE)/repos/$RepoOwner/$RepoName/releases/latest"
+    $Headers = @{ Accept = "application/vnd.github.v3+json" }
+    if ($env:GITHUB_TOKEN) {
+      $Headers.Add("Authorization", "Bearer $($env:GITHUB_TOKEN)")
+    }
+    try {
+      $Release = Invoke-RestMethod -Uri $ApiUrl -Headers $Headers -TimeoutSec $Script:TimeoutSec -ErrorAction Stop
+    }
+    catch {
+      Write-Warning "'$($SoftwareItem.SoftwareName)': GitHub API request failed: $($_.Exception.Message)"
+      return @{ Link = $Null; FileName = $CurrentFileName }
+    }
+    $Asset = $Release.assets | Where-Object { $_.name -like $SoftwareItem.SearchPattern } | Select-Object -First 1
+    if ($Asset) {
+      return @{ Link = $Asset.browser_download_url; FileName = $Asset.name }
+    }
+    Write-Warning "'$($SoftwareItem.SoftwareName)': no release asset matches '$($SoftwareItem.SearchPattern)'."
+    return @{ Link = $Null; FileName = $CurrentFileName }
+  }
+
+  function Resolve-WebPageDownload {
+    # Returns $Null when the URL cannot be resolved at all (the whole deployment is then skipped)
+    param ([Object]$SoftwareItem, [string]$DownloadUrl, [string]$CurrentFileName)
+    $SoftwareName = $SoftwareItem.SoftwareName
+    # Force strictly to string to prevent array injection
+    $PageUrl = [string](Get-AbsoluteUri -DownloadUrl $DownloadUrl -SoftwareName $SoftwareName)
+    if (-not $PageUrl) {
+      return $Null
+    }
+    $Skip = $Script:SkipCertCheck
+    $WebResponse = $Null
+    $PageError = $Null
+    # A direct file link needs no link search: fetching it would buffer the whole file in memory
+    $PageLeaf = ($PageUrl | Split-Path -Leaf) -replace "[?&].*$", "" -replace "%20", " "
+    if ($PageLeaf -notlike $SoftwareItem.SearchPattern) {
+      try {
+        $WebResponse = Invoke-WebRequest -Uri $PageUrl -UseBasicParsing -DisableKeepAlive -UserAgent $Script:UserAgent -TimeoutSec $Script:TimeoutSec @Skip -ErrorAction Stop
+      }
+      catch {
+        $PageError = $_.Exception.Message
+      }
+    }
+    $Pattern = if ($SoftwareName -eq "imagine") {
+      "*download.php?arch=x64&unicode=1&full=0&setup=1*"
+    }
+    else {
+      $SoftwareItem.SearchPattern
+    }
+    $FoundLinks = @($WebResponse.Links.href | Where-Object { $_ -like $Pattern })
+
+    $Link = $PageUrl
+    $FileName = $CurrentFileName
+    if ($FoundLinks.Count -gt 0) {
+      $Link = [string]$FoundLinks[0]
+      if ($SoftwareName -eq "vvoddpu" -and $FoundLinks[0] -like "*0.zip") {
+        $Link = [string]$FoundLinks[1]
+      }
+      if ($SoftwareName -eq "victoria") {
+        $Link = [string]$FoundLinks[1].Substring($FoundLinks[1].LastIndexOf("https:"))
+      }
+      $Link = ConvertTo-AbsoluteLink -Link $Link -BaseUrl $PageUrl
+    }
+    elseif ($Link -match '//github\.com/') {
+      $Link = $Null
+    }
+
+    if ($Link) {
+      # Strip query-style suffixes (e.g. "?x=1" or "&download=true") from the file name
+      $FileName = ($Link | Split-Path -Leaf) -replace "[?&].*$", "" -replace "%20", " "
+    }
+    if ($SoftwareName -eq "imagine" -and $FoundLinks.Count -gt 0) {
+      $Version = ($FoundLinks[0] -split "version=")[1]
+      $FileName = "Imagine_${Version}_x64_Unicode.exe"
+    }
+    if ($SoftwareName -eq "cloudflare_warp" -and $FileName) {
+      $FileName = "cloudflare_warp_$FileName.msi"
+    }
+
+    # PROTECTION: the resolved name must match SearchPattern, otherwise a web page would be saved as a file
+    if ($Link -and $FileName -and ($FileName -notlike $SoftwareItem.SearchPattern)) {
+      $Reason = if ($PageError) { " (page request failed: $PageError)" } else { "" }
+      Write-Warning "'$SoftwareName': no link matching '$($SoftwareItem.SearchPattern)' found (got '$FileName')$Reason, skipped."
+      $Link = $Null
+      $FileName = $CurrentFileName
+    }
+    return @{ Link = $Link; FileName = $FileName }
+  }
+
+  function Update-DynamicSoftwareUrls {
+    param ([Array]$SoftwareArray, [Array]$ActiveInstalls)
+    $IrfanViewVersion = $Null
+
+    foreach ($Soft in $SoftwareArray) {
+      if ($Soft.SoftwareName -notin $ActiveInstalls) {
+        continue
+      }
+      switch ($Soft.SoftwareName) {
+        { $_ -match "^irfanview" } {
+          if (-not $IrfanViewVersion) {
+            $HtmlContent = (Invoke-WebRequest -Uri $env:DOWNSTALL_IRFANVIEW_URL -UserAgent $Script:UserAgent -TimeoutSec $Script:TimeoutSec).Content
+            $Match = [regex]::Match($HtmlContent, "(?i)version\s*([\d\.]+)")
+            if ($Match.Success) {
+              $IrfanViewVersion = $Match.Groups[1].Value.Replace(".", "")
+            }
+          }
+          $Soft.DownloadUrl = $Soft.DownloadUrl.Replace('#irfanviewVersion', $IrfanViewVersion)
+        }
+        "opera" {
+          $BaseUri = $env:DOWNSTALL_OPERA_URL
+          $LatestVer = @(Get-PageLinks $BaseUri | Where-Object { $_ -match "^\d+\.\d+\.\d+\.\d+/?$" }) | Sort-Object -Property { [version]($_ -replace '/', '') } | Select-Object -Last 1
+          $Soft.DownloadUrl = $Soft.DownloadUrl.Replace('#operaUrl', "$BaseUri$LatestVer" + "win/")
+        }
+        { $_ -match "^softethervpn" } {
+          $BaseUri = $env:DOWNSTALL_SOFTETHER_URL
+          # Filter RTM versions and sort them correctly by extracting the embedded date (YYYY.MM.DD)
+          $LatestNode = @(Get-PageLinks $BaseUri | Where-Object { $_ -match "v\d+\.\d+-\d+-rtm-(\d{4}\.\d{2}\.\d{2})-tree" }) | Sort-Object -Property {
+            $DateStr = [regex]::Match($_, "rtm-(\d{4}\.\d{2}\.\d{2})-tree").Groups[1].Value
+            [datetime]::ParseExact($DateStr, "yyyy.MM.dd", $Null)
+          } | Select-Object -Last 1
+
+          $RootUri = ([uri]$BaseUri).GetLeftPart([System.UriPartial]::Authority) + "/"
+          if ($Soft.SoftwareName -eq "softethervpn") {
+            $Soft.DownloadUrl = $Soft.DownloadUrl.Replace('#softethervpnUrl', "$RootUri$LatestNode" + "Windows/SoftEther_VPN_Client/")
+          }
+          else {
+            $Soft.DownloadUrl = $Soft.DownloadUrl.Replace('#softethervpnServerUrl', "$RootUri$LatestNode" + "Windows/SoftEther_VPN_Server_and_VPN_Bridge/")
+          }
+        }
+      }
+    }
+  }
+
+  function Sync-SoftwareFile {
+    # Downloads the file when needed; returns the file name to install, or $Null if the download failed
+    param (
+      [Object]$SoftwareItem,
+      [string]$FilePath,
+      [string]$CurrentFileName,
+      [string]$FileName,
+      [string]$Link
+    )
+    if (-not $FileName) {
+      Write-Warning "'$($SoftwareItem.SoftwareName)': file name not resolved (resolved URL: '$Link'), nothing to download."
+      return $FileName
+    }
+    if (-not $Link) {
+      return $FileName
+    }
+    if ($CurrentFileName -eq $FileName) {
+      $LocalPath = Join-Path $FilePath $CurrentFileName
+      if (-not (Test-FileUpdateRequired -LocalFilePath $LocalPath -DownloadUrl $Link -SoftwareName $SoftwareItem.SoftwareName)) {
+        return $FileName
+      }
+    }
+
+    Write-Warning "+$FileName"
+    if (-not (Test-Path $FilePath)) {
+      $Null = New-Item $FilePath -ItemType Directory
+    }
+    try {
+      Start-DownloadWithProgress -Uri $Link -OutFile (Join-Path $FilePath $FileName) -SoftwareName $SoftwareItem.SoftwareName
+    }
+    catch {
+      Write-Warning "$CurrentFileName - Error: $($_.Exception.Message)"
+      return $Null # Do not try to install a failed download
+    }
+    if ($CurrentFileName -and ($CurrentFileName -ne $FileName)) {
+      Write-Warning "-$CurrentFileName deleted!"
+      Remove-Item -Path (Join-Path $FilePath $CurrentFileName) -Force -Recurse -ErrorAction SilentlyContinue
+    }
+    return $FileName
+  }
+
+  # ==========================================
+  # OFFICE 365
+  # ==========================================
   function Invoke-Office365Setup {
     param ([String]$SetupDirectory)
 
@@ -426,7 +694,7 @@ begin {
     # Check if setup.exe already exists
     $RootDirectory = $SetupDirectory | Split-Path -Parent | Split-Path -Parent
     if (Test-Path (Join-Path $RootDirectory "setup.exe")) {
-      write-warning "Office Deployment Tool already exists in $RootDirectory. Skipping download."
+      Write-Warning "Office Deployment Tool already exists in $RootDirectory. Skipping download."
       return
     }
 
@@ -441,10 +709,11 @@ begin {
     if (-not (Test-Path $SetupDirectory)) {
       $Null = New-Item $SetupDirectory -ItemType Directory
     }
+    $ExtractPath = Join-Path $SetupDirectory "odt_temp_extract"
     Push-Location -Path $SetupDirectory
     try {
       # 1. Scrape the Microsoft download page for the latest ODT link
-      $WebResult = Invoke-WebRequest -Uri $env:DOWNSTALL_OFFICE_ODT_URL -UseBasicParsing -UserAgent $Global:UserAgent -TimeoutSec 30
+      $WebResult = Invoke-WebRequest -Uri $env:DOWNSTALL_OFFICE_ODT_URL -UseBasicParsing -UserAgent $Script:UserAgent -TimeoutSec $Script:TimeoutSec
       # Filter links to find the direct .exe download URL
       $DownloadUrl = $WebResult.Links | Where-Object { $_.href -like "*officedeploymenttool*.exe" } | Select-Object -ExpandProperty href -First 1
       if (-not $DownloadUrl) {
@@ -455,24 +724,19 @@ begin {
       $ExePath = Join-Path $SetupDirectory "officedeploymenttool.exe"
       Start-DownloadWithProgress -Uri $DownloadUrl -OutFile $ExePath -SoftwareName "Office Setup Tool"
 
-      # 3. Create a temp folder for extraction to avoid file conflicts
-      $ExtractPath = Join-Path $SetupDirectory "odt_temp_extract"
+      # 3. Extract into a temp folder to avoid file conflicts
       if (Test-Path $ExtractPath) {
         Remove-Item $ExtractPath -Recurse -Force
       }
       $Null = New-Item -Path $ExtractPath -ItemType Directory
-
-      # Extract the contents silently
       Start-Process -FilePath $ExePath -ArgumentList "/quiet /extract:`"$ExtractPath`"" -Wait
 
       # Move only the necessary setup.exe to the main directory
       $ExtractedSetup = Join-Path $ExtractPath "setup.exe"
-      if (Test-Path $ExtractedSetup) {
-        Move-Item -Path $ExtractedSetup -Destination $SetupDirectory -Force
-      }
-      else {
+      if (-not (Test-Path $ExtractedSetup)) {
         throw "Extraction failed: setup.exe not found in extracted files."
       }
+      Move-Item -Path $ExtractedSetup -Destination $SetupDirectory -Force
 
       # 4. Generate the config.xml and begin downloading Office installation bits
       $ConfigXmlPath = Join-Path $SetupDirectory "config.xml"
@@ -494,8 +758,145 @@ begin {
   }
 
   # ==========================================
-  # INSTALLATION FUNCTIONS
+  # POST-INSTALL
   # ==========================================
+  function Invoke-PostInstallStep {
+    param ([Object]$Step, [string]$DownloadDir)
+    switch ($Step.Action) {
+      "Shortcut" {
+        $Src = $Null
+        $Retry = 0
+        while (-not $Src -and $Retry -lt 10) {
+          $Src = if ($Step.From -eq "StartMenu") {
+            Get-ChildItem -Path $Script:CommonPrograms -Filter $Step.File -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+          }
+          else {
+            Get-Item -Path (Join-Path $DownloadDir $Step.File) -ErrorAction SilentlyContinue
+          }
+          if (-not $Src) {
+            Start-Sleep -Seconds 1; $Retry++
+          }
+        }
+        if ($Src) {
+          $DestName = if ($Step.Rename) { $Step.Rename } else { $Src.Name }
+          Copy-Item -Path $Src.FullName -Destination (Join-Path $Script:CommonDesktop $DestName) -Force
+        }
+        else {
+          Write-Warning "Invoke-PostInstall: Shortcut source '$($Step.File)' not found after 10 seconds."
+        }
+      }
+      "Registry" {
+        if (-not (Test-Path $Step.Path)) {
+          $Null = New-Item -Path $Step.Path -ItemType Directory -Force -ErrorAction SilentlyContinue
+        }
+        Set-ItemProperty -Path $Step.Path -Name $Step.Name -Value $Step.Value -Force
+      }
+      "Service" {
+        foreach ($ServiceName in $Step.Name) {
+          Set-Service $ServiceName -StartupType $Step.State -ErrorAction SilentlyContinue
+          if ($Step.Stop) {
+            Stop-Service $ServiceName -Force -ErrorAction SilentlyContinue
+          }
+        }
+      }
+      "Copy" {
+        # Destination may contain variables such as $Env:APPDATA
+        $DestinationPath = $ExecutionContext.InvokeCommand.ExpandString($Step.Dest)
+        $FoundFiles = Get-ChildItem -Path $DownloadDir -Filter $Step.Source -Recurse -Force -ErrorAction SilentlyContinue
+        if ($FoundFiles) {
+          if (-not (Test-Path $DestinationPath)) {
+            $Null = New-Item -Path $DestinationPath -ItemType Directory -Force -ErrorAction SilentlyContinue
+          }
+          foreach ($File in $FoundFiles) {
+            Copy-Item -Path $File.FullName -Destination $DestinationPath -Force -ErrorAction SilentlyContinue
+          }
+        }
+      }
+      "StopProcess" {
+        foreach ($ProcessName in $Step.Name) {
+          Get-Process -Name $ProcessName -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+        }
+      }
+      "Remove" {
+        $RemovePath = $ExecutionContext.InvokeCommand.ExpandString($Step.Path)
+        if (Test-Path $RemovePath) {
+          Remove-Item -Path $RemovePath -Recurse -Force -ErrorAction SilentlyContinue
+        }
+      }
+      "StartProcess" {
+        Start-Process -FilePath $Step.FilePath -ArgumentList $Step.Arguments -Wait -ErrorAction SilentlyContinue
+      }
+    }
+  }
+
+  function Invoke-MasActivation {
+    $OsMajor = [System.Environment]::OSVersion.Version.Major
+    Write-Host "You have Windows $OsMajor"
+    $Choice = Read-Host "Do you really want to download and execute the remote script? (Y/N)"
+    if ($Choice -notmatch "^[yY]$") {
+      Write-Host "Execution canceled by the user." -ForegroundColor Yellow
+      return
+    }
+    Write-Host "Starting script..." -ForegroundColor Cyan
+    $MasScript = [ScriptBlock]::Create((Invoke-RestMethod $env:DOWNSTALL_MAS_URL))
+    if ($OsMajor -ge 10) {
+      Write-Host "KMS38 windows activation and Office Ohook activation"
+      & $MasScript /KMS38 /Ohook
+    }
+    else {
+      Write-Host "KMS windows activation only"
+      & $MasScript /KMS-WindowsOffice /KMS-RenewalTask
+    }
+  }
+
+  function Update-EaesRate {
+    param ([Object]$SoftwareItem, [string]$ArchivePath)
+    $EaesPath = "${Env:ProgramFiles(x86)}\МНС\Плательщик ЕАЭС*\description"
+    $SetupDir = $Null
+    if (Test-Path $EaesPath) {
+      $SetupDir = (Get-Item -Path $EaesPath -Force | Select-Object -First 1).FullName
+    }
+    else {
+      foreach ($Drive in Get-AdditionalDriveRoots) {
+        if ($Found = Get-ChildItem -Path "$Drive*" -Include $SoftwareItem.SetupPattern -Recurse -Force -ErrorAction Ignore) {
+          $SetupDir = $Found | Select-Object -First 1 | Split-Path -Parent; break
+        }
+      }
+    }
+    if (-not $SetupDir) {
+      Write-Warning "Can't find platelschik_eaes directory for rate update."
+      return
+    }
+    Remove-Item (Join-Path $SetupDir "reduced_rate_nds.stbl") -Force -ErrorAction Ignore
+    Remove-Item (Join-Path $SetupDir $SoftwareItem.SetupPattern) -Force -ErrorAction Ignore
+    Write-Host "Extracting Eaes rate update to $SetupDir..."
+    Expand-Archive -Path $ArchivePath -DestinationPath $SetupDir -Force -ErrorAction SilentlyContinue
+  }
+
+  function Update-RdpWrapIni {
+    param ([Object]$SoftwareItem, [string]$FilePath)
+    $RdpPath = Join-Path $Script:ProgramFiles "RDP Wrapper"
+    $SetupDir = $Null
+    if (Test-Path $RdpPath) {
+      $SetupDir = $RdpPath
+    }
+    else {
+      foreach ($Drive in Get-AdditionalDriveRoots) {
+        if ($Found = Get-ChildItem -Path "$Drive*" -Directory -Recurse -Force -ErrorAction Ignore | Where-Object { $_.Name -match "RDP Wrapper" }) {
+          $SetupDir = $Found.FullName | Select-Object -First 1; break
+        }
+      }
+    }
+    if (-not $SetupDir) {
+      Write-Warning "Can't find RDPWrap directory."
+      return
+    }
+    Stop-Service TermService -Force -ErrorAction SilentlyContinue
+    Remove-Item (Join-Path $SetupDir $SoftwareItem.SearchPattern) -Force -ErrorAction SilentlyContinue
+    Move-Item -Path $FilePath -Destination $SetupDir -Force -ErrorAction SilentlyContinue
+    Start-Service TermService -ErrorAction SilentlyContinue
+  }
+
   function Invoke-PostInstall {
     param (
       [Parameter(Mandatory = $true)] [Object]$SoftwareItem,
@@ -505,109 +906,24 @@ begin {
     $SoftwareName = $SoftwareItem.SoftwareName
     $FullFilePath = Join-Path -Path $DownloadDir -ChildPath $FileName
 
-    if ($SoftwareItem.PostInstall) {
-      foreach ($Step in $SoftwareItem.PostInstall) {
-        switch ($Step.Action) {
-          "Shortcut" {
-            $Src = $Null
-            $Retry = 0
-            while (-not $Src -and $Retry -lt 10) {
-              if ($Step.From -eq "StartMenu") {
-                $Src = Get-ChildItem -Path $CommonPrograms -Filter $Step.File -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-              }
-              else {
-                $Src = Get-Item -Path (Join-Path $DownloadDir $Step.File) -ErrorAction SilentlyContinue
-              }
-              if (-not $Src) {
-                Start-Sleep -Seconds 1; $Retry++
-              }
-            }
-            if ($Src) {
-              $DestName = if ($Step.Rename) {
-                $Step.Rename
-              }
-              else {
-                $Src.Name
-              }
-              $Null = Copy-Item -Path $Src.FullName -Destination (Join-Path $CommonDesktop $DestName) -Force
-            }
-            else {
-              Write-Warning "Invoke-PostInstall: Shortcut source '$($Step.File)' not found after 10 seconds."
-            }
-          }
-          "Registry" {
-            if (-not (Test-Path $Step.Path)) {
-              $Null = New-Item -Path $Step.Path -ItemType Directory -Force -ErrorAction SilentlyContinue
-            }
-            Set-ItemProperty -Path $Step.Path -Name $Step.Name -Value $Step.Value -Force
-          }
-          "Service" {
-            $Step.Name | ForEach-Object {
-              Set-Service $_ -StartupType $Step.State -ErrorAction SilentlyContinue
-              if ($Step.Stop) {
-                Stop-Service $_ -Force -ErrorAction SilentlyContinue
-              }
-            }
-          }
-          "Copy" {
-            $DestinationPath = Invoke-Expression "`"$($Step.Dest)`""
-            $FoundFiles = Get-ChildItem -Path $DownloadDir -Filter $Step.Source -Recurse -Force -ErrorAction SilentlyContinue
-            if ($FoundFiles) {
-              if (-not (Test-Path $DestinationPath)) {
-                $Null = New-Item -Path $DestinationPath -ItemType Directory -Force -ErrorAction SilentlyContinue
-              }
-              foreach ($File in $FoundFiles) {
-                Copy-Item -Path $File.FullName -Destination $DestinationPath -Force -ErrorAction SilentlyContinue
-              }
-            }
-          }
-          "StopProcess" {
-            $Step.Name | ForEach-Object {
-              Get-Process -Name $_ -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-            }
-          }
-          "Remove" {
-            $RemovePath = Invoke-Expression "`"$($Step.Path)`""
-            if (Test-Path $RemovePath) {
-              Remove-Item -Path $RemovePath -Recurse -Force -ErrorAction SilentlyContinue
-            }
-          }
-          "StartProcess" {
-            Start-Process -FilePath $Step.FilePath -ArgumentList $Step.Arguments -Wait -ErrorAction SilentlyContinue
-          }
-        }
-      }
+    foreach ($Step in $SoftwareItem.PostInstall) {
+      Invoke-PostInstallStep -Step $Step -DownloadDir $DownloadDir
     }
-    # Special Cases
+
+    # Special cases (switch -Wildcard runs every matching branch, e.g. "office365" also matches "office*")
     switch -Wildcard ($SoftwareName) {
       "mas" {
-        $OsMajor = [System.Environment]::OSVersion.Version.Major
-        Write-Host "You have Windows $OsMajor"
-        $Choice = Read-Host "Do you really want to download and execute the remote script? (Y/N)"
-        if ($Choice -match "^[yY]$") {
-          Write-Host "Starting script..." -ForegroundColor Cyan
-          if ($OsMajor -ge 10) {
-            Write-Host "KMS38 windows activation and Office Ohook activation"
-            & ([ScriptBlock]::Create((Invoke-RestMethod $env:DOWNSTALL_MAS_URL))) /KMS38 /Ohook
-          }
-          else {
-            Write-Host "KMS windows activation only"
-            & ([ScriptBlock]::Create((Invoke-RestMethod $env:DOWNSTALL_MAS_URL))) /KMS-WindowsOffice /KMS-RenewalTask
-          }
-        }
-        else {
-          Write-Host "Execution canceled by the user." -ForegroundColor Yellow
-        }
+        Invoke-MasActivation
       }
       "office365" {
         $SetupPath = $DownloadDir | Split-Path -Parent | Split-Path -Parent
         Start-Process -FilePath (Join-Path $SetupPath "setup.exe") -ArgumentList "/configure `"$SetupPath\config.xml`"" -Wait
       }
       "office*" {
-        @("Word.lnk", "Excel.lnk", "Powerpoint.lnk") | ForEach-Object {
-          $ShortcutPath = Join-Path $CommonPrograms $_
+        foreach ($Shortcut in "Word.lnk", "Excel.lnk", "Powerpoint.lnk") {
+          $ShortcutPath = Join-Path $Script:CommonPrograms $Shortcut
           if (Test-Path $ShortcutPath) {
-            Copy-Item -Path $ShortcutPath -Destination $CommonDesktop -Force
+            Copy-Item -Path $ShortcutPath -Destination $Script:CommonDesktop -Force
           }
         }
       }
@@ -616,9 +932,9 @@ begin {
       }
       "total_commander" {
         # Check native x64 path first, fallback to x86 path
-        $Dest = Join-Path $ProgramFiles "Total Commander"
+        $Dest = Join-Path $Script:ProgramFiles "Total Commander"
         if (-not (Test-Path $Dest)) {
-          $Dest = Join-Path $ProgramFilesX86 "Total Commander"
+          $Dest = Join-Path $Script:ProgramFilesX86 "Total Commander"
         }
         $Null = Get-ChildItem -Path $DownloadDir -Include wincmd.key, TOTALCMD*.EXE -Recurse -Force -ErrorAction Ignore | Copy-Item -Destination $Dest -Force
       }
@@ -630,64 +946,140 @@ begin {
         Get-Process | Where-Object Path -match "Viber" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
       }
       "imagine_plugin_*" {
-        $PluginDir = Join-Path $LocalAppData "Imagine\Plugin"
+        $PluginDir = Join-Path $Script:LocalAppData "Imagine\Plugin"
         if (-not (Test-Path $PluginDir)) {
           $Null = New-Item -ItemType Directory -Path $PluginDir -Force -ErrorAction SilentlyContinue
         }
-        $Null = Expand-Archive -Path $FullFilePath -DestinationPath $PluginDir -Force -ErrorAction SilentlyContinue
+        Expand-Archive -Path $FullFilePath -DestinationPath $PluginDir -Force -ErrorAction SilentlyContinue
       }
       "ventoy_linux" {
         Write-Warning "$SoftwareName is just for Linux :)"
       }
       "platelschik_eaes_rate" {
-        $EaesPath = "${Env:ProgramFiles(x86)}\МНС\Плательщик ЕАЭС*\description"
-        $SetupDir = $Null
-        if (Test-Path $EaesPath) {
-          $SetupDir = (Get-Item -Path $EaesPath -Force | Select-Object -First 1).FullName
-        }
-        else {
-          $SearchDrives = Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Root -ne "C:\" } | Select-Object -ExpandProperty Root
-          foreach ($Drive in $SearchDrives) {
-            if ($Found = Get-ChildItem -Path "$Drive*" -Include $SoftwareItem.SetupPattern -Recurse -Force -ErrorAction Ignore) {
-              $SetupDir = $Found | Select-Object -First 1 | Split-Path -Parent; break
-            }
-          }
-        }
-        if ($SetupDir) {
-          Remove-Item (Join-Path $SetupDir "reduced_rate_nds.stbl") -Force -ErrorAction Ignore
-          Remove-Item (Join-Path $SetupDir $SoftwareItem.SetupPattern) -Force -ErrorAction Ignore
-          Write-Host "Extracting Eaes rate update to $SetupDir..."
-          Expand-Archive -Path $FullFilePath -DestinationPath $SetupDir -Force -ErrorAction SilentlyContinue
-        }
-        else {
-          Write-Warning "Can't find platelschik_eaes directory for rate update."
-        }
+        Update-EaesRate -SoftwareItem $SoftwareItem -ArchivePath $FullFilePath
       }
       "rdpwrap_ini" {
-        $RdpPath = Join-Path $ProgramFiles "RDP Wrapper"
-        $SetupDir = $Null
-        if (Test-Path $RdpPath) {
-          $SetupDir = $RdpPath
+        Update-RdpWrapIni -SoftwareItem $SoftwareItem -FilePath $FullFilePath
+      }
+    }
+  }
+
+  # ==========================================
+  # INSTALLATION
+  # ==========================================
+  function Expand-SoftwareArchive {
+    # Returns $true when extraction was attempted with an available tool
+    param ([string]$ArchivePath, [string]$DestDir, [string]$ArchiveArgs)
+    switch -Regex ([System.IO.Path]::GetExtension($ArchivePath).ToLower()) {
+      "\.zip$" {
+        Write-Host "Extracting ZIP using built-in Expand-Archive..."
+        Expand-Archive -Path $ArchivePath -DestinationPath $DestDir -Force -ErrorAction SilentlyContinue
+        return $true
+      }
+      "\.(gz|tgz|tar)$" {
+        Write-Host "Extracting GZ/TAR using built-in Windows tar.exe..."
+        Start-Process -FilePath "tar.exe" -ArgumentList "-xf `"$ArchivePath`" -C `"$DestDir`"" -Wait -NoNewWindow -ErrorAction SilentlyContinue
+        return $true
+      }
+      "\.(rar|7z)$" {
+        $ProgramFilesPaths = @($env:ProgramFiles, ${env:ProgramFiles(x86)}) | Where-Object { $_ } | Select-Object -Unique
+        $WinRarPath = $ProgramFilesPaths | ForEach-Object { Join-Path $_ "WinRAR\Winrar.exe" } | Where-Object { Test-Path $_ } | Select-Object -First 1
+        $SevenZipPath = $ProgramFilesPaths | ForEach-Object { Join-Path $_ "7-Zip\7z.exe" } | Where-Object { Test-Path $_ } | Select-Object -First 1
+        if ($WinRarPath) {
+          $WinRarArgs = if ($ArchiveArgs) { "x -o+ $ArchiveArgs" } else { "x -o+" }
+          Start-Process -FilePath $WinRarPath -ArgumentList "$WinRarArgs `"$ArchivePath`" `"$DestDir`"" -WindowStyle Hidden -Wait -ErrorAction SilentlyContinue
+          return $true
+        }
+        if ($SevenZipPath) {
+          Start-Process -FilePath $SevenZipPath -ArgumentList "x `"$ArchivePath`" -o`"$DestDir`" -y" -WindowStyle Hidden -Wait -ErrorAction SilentlyContinue
+          return $true
+        }
+        Write-Warning "Cannot extract '.rar/.7z'. Please install WinRAR or 7-Zip first! (Windows 10 lacks native support)."
+        return $false
+      }
+      default {
+        Write-Warning "Unknown archive format: $([System.IO.Path]::GetExtension($ArchivePath))"
+        return $false
+      }
+    }
+  }
+
+  function Install-ArchivePackage {
+    param ([Object]$SoftwareItem, [string]$FullFilePath)
+    $SoftwareName = $SoftwareItem.SoftwareName
+    $ExtractSingleExe = [bool]$SoftwareItem.ExtractSingleExe
+    $UseTempDir = $SoftwareItem.SetupPattern -or $ExtractSingleExe
+
+    # Without SetupPattern/ExtractSingleExe the archive is simply unpacked to a folder on the desktop
+    $DestDir = if ($UseTempDir) {
+      Join-Path $Script:TempPath "temp_downstall_$SoftwareName"
+    }
+    else {
+      Join-Path $Script:CommonDesktop $SoftwareName
+    }
+    $Null = New-Item -ItemType Directory -Force -Path $DestDir
+
+    if (-not (Expand-SoftwareArchive -ArchivePath $FullFilePath -DestDir $DestDir -ArchiveArgs $SoftwareItem.ArchiveArgs)) {
+      return
+    }
+
+    if ($SoftwareItem.SetupPattern) {
+      $ExtractedItems = Get-ChildItem -Path (Join-Path $DestDir "*") -Include $SoftwareItem.SetupPattern -Recurse -Force
+      if (-not $ExtractedItems) {
+        Write-Warning "Setup pattern '$($SoftwareItem.SetupPattern)' not found in extracted archive."
+      }
+      else {
+        $TargetFile = $ExtractedItems | Select-Object -First 1
+        if ($ExtractSingleExe) {
+          # Portable version: just copy to the desktop
+          Copy-Item -Path $TargetFile.FullName -Destination $Script:CommonDesktop -Force -ErrorAction SilentlyContinue
+          Write-Host "Copied $($TargetFile.Name) to Desktop."
         }
         else {
-          $SearchDrives = Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Root -ne "C:\" } | Select-Object -ExpandProperty Root
-          foreach ($Drive in $SearchDrives) {
-            if ($Found = Get-ChildItem -Path "$Drive*" -Directory -Recurse -Force -ErrorAction Ignore | Where-Object { $_.Name -match "RDP Wrapper" }) {
-              $SetupDir = $Found.FullName | Select-Object -First 1; break
+          Start-Installer -FilePath $TargetFile.FullName -Arguments $SoftwareItem.InstallArgs
+          # Specific action for Avest
+          if ($SoftwareName -eq "avest") {
+            $AvestSetup = Get-ChildItem -Path (Join-Path $DestDir "*") -Include "setupAvCSPBel*.exe" -Recurse -Force | Select-Object -First 1
+            if ($AvestSetup) {
+              Start-Installer -FilePath $AvestSetup.FullName -Arguments "/verysilent /devices=avToken,avPass,iKey"
             }
           }
-        }
-        if ($SetupDir) {
-          Stop-Service TermService -Force -ErrorAction SilentlyContinue
-          Remove-Item (Join-Path $SetupDir $SoftwareItem.SearchPattern) -Force -ErrorAction SilentlyContinue
-          Move-Item -Path $FullFilePath -Destination $SetupDir -Force -ErrorAction SilentlyContinue
-          Start-Service TermService -ErrorAction SilentlyContinue
-        }
-        else {
-          Write-Warning "Can't find RDPWrap directory."
         }
       }
     }
+    elseif ($ExtractSingleExe) {
+      $FirstExe = Get-ChildItem $DestDir -Filter "*.exe" -Recurse | Select-Object -First 1
+      if ($FirstExe) {
+        Copy-Item -Path $FirstExe.FullName -Destination $Script:CommonDesktop -Force -ErrorAction SilentlyContinue
+      }
+    }
+
+    if ($UseTempDir -and (Test-Path $DestDir)) {
+      Remove-Item $DestDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+  }
+
+  function Install-FilePackage {
+    # Returns $false when the file was rejected (post-install steps are then skipped)
+    param ([Object]$SoftwareItem, [string]$FullFilePath, [string]$FileName)
+    if ($SoftwareItem.ExtractSingleExe) {
+      if (Test-Path $FullFilePath) {
+        Copy-Item -Path $FullFilePath -Destination $Script:CommonDesktop -Force -ErrorAction SilentlyContinue
+      }
+      return $true
+    }
+    # PROTECTION: Check for junk files (web pages instead of EXE)
+    if ($FileName -match "\.(php|html|htm)$") {
+      Write-Warning "File '$FileName' appears to be a web page, not an installer. Download failed or blocked by server."
+      return $false
+    }
+    # PROTECTION: Strict check for the MZ magic bytes in executables
+    if ($FileName -match "\.exe$" -and -not (Test-ExecutableHeader $FullFilePath)) {
+      Write-Warning "File '$FileName' is not a valid executable (Missing MZ header). Download was corrupted or blocked by bot-protection."
+      return $false
+    }
+    Start-Installer -FilePath $FullFilePath -Arguments $SoftwareItem.InstallArgs
+    return $true
   }
 
   function Install-SoftwarePackage {
@@ -700,205 +1092,27 @@ begin {
     $SoftwareName = $SoftwareItem.SoftwareName
     Write-Warning "Install $SoftwareName"
 
-    $CustomInstallOnly = @("imagine_plugin_*", "mas", "office365", "office*", "ventoy_linux", "platelschik_eaes_rate", "rdpwrap_ini")
-    $BypassStandardInstall = $false
-    foreach ($Pattern in $CustomInstallOnly) {
-      if ($SoftwareName -like $Pattern) {
-        $BypassStandardInstall = $true; break
-      }
-    }
-
-    if (Test-Path (Join-Path $PSScriptRoot "downstall+.ps1")) {
-      $BypassStandardInstall = & (Join-Path $PSScriptRoot "downstall+.ps1")
+    $BypassStandardInstall = [bool]($Script:CustomInstallOnly | Where-Object { $SoftwareName -like $_ })
+    # Optional hook: its result decides whether the standard install is skipped
+    $HookPath = Join-Path $PSScriptRoot "downstall+.ps1"
+    if (Test-Path $HookPath) {
+      $BypassStandardInstall = & $HookPath
     }
 
     if (-not $BypassStandardInstall) {
-      $IsArchive = $FileName -match "\.(zip|7z|rar|gz|tgz|tar)$"
-      $ExtractSingleExe = [bool]$SoftwareItem.ExtractSingleExe
-
-      if ($IsArchive) {
-        # Determine file extension
-        $Extension = [System.IO.Path]::GetExtension($FileName).ToLower()
-        # Determine extraction destination
-        $DestDir = if ($SoftwareItem.SetupPattern -or $ExtractSingleExe) {
-          $TempDir = Join-Path $TempPath "temp_downstall_$SoftwareName"
-          $Null = New-Item -ItemType Directory -Force -Path $TempDir
-          $TempDir
-        }
-        else {
-          $DesktopDir = Join-Path $CommonDesktop $SoftwareName
-          $Null = New-Item -ItemType Directory -Force -Path $DesktopDir
-          $DesktopDir
-        }
-
-        # 1. EXTRACT BASED ON FORMAT
-        $ExtractSuccess = $false
-        switch -Regex ($Extension) {
-          "\.zip$" {
-            Write-Host "Extracting ZIP using built-in Expand-Archive..."
-            Expand-Archive -Path $FullFilePath -DestinationPath $DestDir -Force -ErrorAction SilentlyContinue; $ExtractSuccess = $true
-          }
-          "\.(gz|tgz|tar)$" {
-            Write-Host "Extracting GZ/TAR using built-in Windows tar.exe..."
-            Start-Process -FilePath "tar.exe" -ArgumentList "-xf `"$FullFilePath`" -C `"$DestDir`"" -Wait -NoNewWindow -ErrorAction SilentlyContinue; $ExtractSuccess = $true
-          }
-          "\.(rar|7z)$" {
-            $ProgramFilesPaths = @($env:ProgramFiles, ${env:ProgramFiles(x86)}) | Where-Object { $_ } | Select-Object -Unique
-            $WinRarPath = $ProgramFilesPaths | ForEach-Object { Join-Path $_ "WinRAR\Winrar.exe" } | Where-Object { Test-Path $_ } | Select-Object -First 1
-            $7zPath = $ProgramFilesPaths | ForEach-Object { Join-Path $_ "7-Zip\7z.exe" } | Where-Object { Test-Path $_ } | Select-Object -First 1
-
-            if (Test-Path $WinRarPath) {
-              $WinRarArgs = if ($SoftwareItem.ArchiveArgs) {
-                "x -o+ $($SoftwareItem.ArchiveArgs)"
-              }
-              else {
-                "x -o+"
-              }
-              Start-Process -FilePath $WinRarPath -ArgumentList "$WinRarArgs `"$FullFilePath`" `"$DestDir`"" -WindowStyle Hidden -Wait -ErrorAction SilentlyContinue
-              $ExtractSuccess = $true
-            }
-            elseif (Test-Path $7zPath) {
-              Start-Process -FilePath $7zPath -ArgumentList "x `"$FullFilePath`" -o`"$DestDir`" -y" -WindowStyle Hidden -Wait -ErrorAction SilentlyContinue
-              $ExtractSuccess = $true
-            }
-            else {
-              Write-Warning "Cannot extract '$Extension'. Please install WinRAR or 7-Zip first! (Windows 10 lacks native support)."
-            }
-          }
-          default {
-            Write-Warning "Unknown archive format: $Extension"
-          }
-        }
-
-        # 2. POST-EXTRACTION ACTIONS
-        if ($ExtractSuccess) {
-          if ($SoftwareItem.SetupPattern) {
-            $ExtractedItems = Get-ChildItem -Path "$DestDir\*" -Include $SoftwareItem.SetupPattern -Recurse -Force
-            if ($ExtractedItems) {
-              $TargetFile = $ExtractedItems | Select-Object -First 1
-              if ($ExtractSingleExe) {
-                # If only extraction is needed (e.g., Portable version to Desktop)
-                Copy-Item -Path $TargetFile.FullName -Destination $CommonDesktop -Force -ErrorAction SilentlyContinue
-                Write-Host "Copied $($TargetFile.Name) to Desktop."
-              }
-              else {
-                # Normal mode: run the installer
-                $LaunchArgs = if ($SoftwareItem.InstallArgs) {
-                  $SoftwareItem.InstallArgs
-                }
-                else {
-                  ""
-                }
-                Start-Process -FilePath $TargetFile.FullName -ArgumentList $LaunchArgs -Wait -ErrorAction SilentlyContinue
-                # Specific action for Avest
-                if ($SoftwareName -eq "avest") {
-                  $AvestSetup = Get-ChildItem -Path "$DestDir\*" -Include "setupAvCSPBel*.exe" -Recurse -Force | Select-Object -First 1
-                  if ($AvestSetup) {
-                    Start-Process -FilePath $AvestSetup.FullName -ArgumentList "/verysilent /devices=avToken,avPass,iKey" -Wait -ErrorAction SilentlyContinue
-                  }
-                }
-              }
-            }
-            else {
-              Write-Warning "Setup pattern '$($SoftwareItem.SetupPattern)' not found in extracted archive."
-            }
-          }
-          elseif ($ExtractSingleExe) {
-            $FirstExe = Get-ChildItem $DestDir -Filter "*.exe" -Recurse | Select-Object -First 1
-            if ($FirstExe) {
-              Copy-Item -Path $FirstExe.FullName -Destination $CommonDesktop -Force -ErrorAction SilentlyContinue
-            }
-          }
-
-          if ($SoftwareItem.SetupPattern -or $ExtractSingleExe) {
-            if (Test-Path $DestDir) {
-              Remove-Item $DestDir -Recurse -Force -ErrorAction SilentlyContinue
-            }
-          }
-        }
+      if ($FileName -match "\.(zip|7z|rar|gz|tgz|tar)$") {
+        Install-ArchivePackage -SoftwareItem $SoftwareItem -FullFilePath $FullFilePath
       }
-      else {
-        if ($ExtractSingleExe) {
-          if (Test-Path $FullFilePath) {
-            Copy-Item -Path $FullFilePath -Destination $CommonDesktop -Force -ErrorAction SilentlyContinue
-          }
-        }
-        else {
-          # PROTECTION: Check for junk files (web pages instead of EXE)
-          if ($FileName -match "\.(php|html|htm)$") {
-            Write-Warning "File '$FileName' appears to be a web page, not an installer. Download failed or blocked by server."
-            return
-          }
-          # PROTECTION: Strict check for the MZ magic bytes in executables
-          if ($FileName -match "\.exe$") {
-            $Header = Get-Content -Path $FullFilePath -TotalCount 2 -Encoding Byte -ErrorAction SilentlyContinue
-            if ($Header -and ($Header[0] -ne 77 -or $Header[1] -ne 90)) {
-              Write-Warning "File '$FileName' is not a valid executable (Missing MZ header). Download was corrupted or blocked by bot-protection."
-              return
-            }
-          }
-          $LaunchArgs = if ($SoftwareItem.InstallArgs) {
-            $SoftwareItem.InstallArgs
-          }
-          else {
-            ""
-          }
-          Start-Process -FilePath $FullFilePath -ArgumentList $LaunchArgs -Wait -ErrorAction SilentlyContinue
-        }
+      elseif (-not (Install-FilePackage -SoftwareItem $SoftwareItem -FullFilePath $FullFilePath -FileName $FileName)) {
+        return
       }
     }
     Invoke-PostInstall -SoftwareItem $SoftwareItem -DownloadDir $FilePath -FileName $FileName
   }
 
   # ==========================================
-  # URL & DEPLOYMENT LOGIC
+  # DEPLOYMENT
   # ==========================================
-  function Update-DynamicSoftwareUrls {
-    param ([Array]$SoftwareArray, [Array]$ActiveInstalls)
-    $IrfanViewVersion = $Null
-
-    foreach ($Soft in $SoftwareArray) {
-      if ($Soft.SoftwareName -notin $ActiveInstalls) {
-        continue
-      }
-      switch ($Soft.SoftwareName) {
-        { $_ -match "^irfanview" } {
-          if (-not $IrfanViewVersion) {
-            $HtmlContent = (Invoke-WebRequest -Uri $env:DOWNSTALL_IRFANVIEW_URL -UserAgent $Global:UserAgent -TimeoutSec 30).Content
-            $Match = [regex]::Match($HtmlContent, "(?i)version\s*([\d\.]+)")
-            if ($Match.Success) {
-              $IrfanViewVersion = $Match.Groups[1].Value.Replace(".", "")
-            }
-          }
-          $Soft.DownloadUrl = $Soft.DownloadUrl.Replace('#irfanviewVersion', $IrfanViewVersion)
-        }
-        "opera" {
-          $BaseUri = $env:DOWNSTALL_OPERA_URL
-          $Links = (Invoke-WebRequest -Uri $BaseUri -UseBasicParsing -UserAgent $Global:UserAgent -TimeoutSec 30).links.href
-          $LatestVer = @($Links | Where-Object { $_ -match "^\d+\.\d+\.\d+\.\d+/?$" }) | Sort-Object -Property { [version]($_ -replace '/', '') } | Select-Object -Last 1
-          $Soft.DownloadUrl = $Soft.DownloadUrl.Replace('#operaUrl', "$BaseUri$LatestVer" + "win/")
-        }
-        { $_ -match "^softethervpn" } {
-          $BaseUri = $env:DOWNSTALL_SOFTETHER_URL
-          $Links = (Invoke-WebRequest -Uri $BaseUri -UseBasicParsing -UserAgent $Global:UserAgent -TimeoutSec 30).links.href
-          # Filter RTM versions and sort them correctly by extracting the embedded date (YYYY.MM.DD)
-          $LatestNode = @($Links | Where-Object { $_ -match "v\d+\.\d+-\d+-rtm-(\d{4}\.\d{2}\.\d{2})-tree" }) | Sort-Object -Property {
-            $DateStr = [regex]::Match($_, "rtm-(\d{4}\.\d{2}\.\d{2})-tree").Groups[1].Value
-            [datetime]::ParseExact($DateStr, "yyyy.MM.dd", $Null)
-          } | Select-Object -Last 1
-
-          $RootUri = ([uri]$BaseUri).GetLeftPart([System.UriPartial]::Authority) + "/"
-          if ($Soft.SoftwareName -eq "softethervpn") {
-            $Soft.DownloadUrl = $Soft.DownloadUrl.Replace('#softethervpnUrl', "$RootUri$LatestNode" + "Windows/SoftEther_VPN_Client/")
-          }
-          else {
-            $Soft.DownloadUrl = $Soft.DownloadUrl.Replace('#softethervpnServerUrl', "$RootUri$LatestNode" + "Windows/SoftEther_VPN_Server_and_VPN_Bridge/")
-          }
-        }
-      }
-    }
-  }
-
   function Invoke-SoftwareDeployment {
     param ([Object]$SoftwareItem)
     $DirInfo = Find-TargetDirectory -SearchPattern $SoftwareItem.SearchPattern -DirectoryName $SoftwareItem.DirectoryName
@@ -907,169 +1121,52 @@ begin {
 
     if ($SoftwareItem.SoftwareName -eq "office365") {
       Invoke-Office365Setup -SetupDirectory $FilePath
-      $DirInfo = Find-TargetDirectory -SearchPattern $SoftwareItem.SearchPattern -DirectoryName $SoftwareItem.DirectoryName
-      $CurrentFileName = $DirInfo.FileName
+      $CurrentFileName = (Find-TargetDirectory -SearchPattern $SoftwareItem.SearchPattern -DirectoryName $SoftwareItem.DirectoryName).FileName
     }
 
     $LinkFileName = $CurrentFileName
     [string]$DownloadUrl = $SoftwareItem.DownloadUrl
 
     if ($DownloadUrl -and -not $InstallOnly) {
-      $DownloadLink = $DownloadUrl
-      # Resolve Yandex/Google/GitHub links
-      if ($DownloadUrl -match '\.yandex\.|yadi\.sk') {
-        $UrlToken = "/d/"
-        $BeginIndex = $DownloadUrl.IndexOf($UrlToken) + $UrlToken.Length
-        $EndIndex = $DownloadUrl.IndexOf("/", $BeginIndex)
-        if ($EndIndex -eq -1) {
-          $UrlDecoded = [System.Web.HttpUtility]::UrlEncode($DownloadUrl)
-          $YandexApi = Invoke-RestMethod "$($env:DOWNSTALL_YANDEX_API_URL)?public_key=$UrlDecoded&limit=200" -UserAgent $Global:UserAgent -TimeoutSec 30 -ErrorAction SilentlyContinue
+      # Resolve Yandex/Google/GitHub/web page links
+      try {
+        if ($DownloadUrl -match '\.yandex\.|yadi\.sk') {
+          $Resolved = Resolve-YandexDownload -SoftwareItem $SoftwareItem -DownloadUrl $DownloadUrl -CurrentFileName $CurrentFileName
+        }
+        elseif ($DownloadUrl -match "drive\.google\.com/file/d") {
+          $Resolved = Resolve-GoogleDriveDownload -DownloadUrl $DownloadUrl -CurrentFileName $CurrentFileName
+        }
+        elseif ($DownloadUrl -match "^https?://github\.com/([^/]+)/([^/]+)") {
+          $Resolved = Resolve-GitHubDownload -SoftwareItem $SoftwareItem -RepoOwner $Matches[1] -RepoName $Matches[2].Replace(".git", "") -CurrentFileName $CurrentFileName
         }
         else {
-          $UrlDecoded = [System.Web.HttpUtility]::UrlEncode($DownloadUrl.Substring(0, $EndIndex))
-          $YandexPath = $DownloadUrl.Substring($EndIndex)
-          $YandexApi = Invoke-RestMethod "$($env:DOWNSTALL_YANDEX_API_URL)?public_key=$UrlDecoded&path=$YandexPath&limit=200" -UserAgent $Global:UserAgent -TimeoutSec 30 -ErrorAction SilentlyContinue
-        }
-        if ($YandexApi.type -eq "file") {
-          $DownloadLink = (Invoke-RestMethod "$($env:DOWNSTALL_YANDEX_API_DL)?public_key=$UrlDecoded" -UserAgent $Global:UserAgent -TimeoutSec 30).href
-          $LinkFileName = [uri]::UnescapeDataString(($DownloadLink -split "filename=")[1].Split("&")[0])
-        }
-        else {
-          $LatestItem = $YandexApi._embedded.items | Where-Object { $_.name -like $SoftwareItem.SearchPattern } | Sort-Object -Property created | Select-Object -Last 1
-          if ($LatestItem) {
-            $LinkFileName = $LatestItem.name
-            $DownloadLink = $LatestItem.file
+          $Resolved = Resolve-WebPageDownload -SoftwareItem $SoftwareItem -DownloadUrl $DownloadUrl -CurrentFileName $CurrentFileName
+          if (-not $Resolved) {
+            return
           }
         }
       }
-      elseif ($DownloadUrl -match "drive\.google\.com/file/d") {
-        $GoogleResponse = Invoke-WebRequest $DownloadUrl -UseBasicParsing -MaximumRedirection 0 -UserAgent $Global:UserAgent -TimeoutSec 30 -ErrorAction SilentlyContinue
-        $DriveId = ($GoogleResponse.links.href | Where-Object { $_ -match "drive\.google\.com/file/d" } | Select-Object -First 1) -split "/" | Select-Object -Last 2 | Select-Object -First 1
-        $TitleMatch = [regex]::Match($GoogleResponse.Content, 'meta property="og:title" content="(.*?)"')
-        if ($TitleMatch.Success) {
-          $LinkFileName = $TitleMatch.Groups[1].Value
-        }
-        $DownloadLink = "$($env:DOWNSTALL_GOOGLE_DRIVE_API)$DriveId"
-      }
-      elseif ($DownloadUrl -match "^https?://github\.com/([^/]+)/([^/]+)") {
-        $RepoOwner = $Matches[1]
-        $RepoName = $Matches[2].Replace(".git", "")
-        $ApiUrl = "$($env:DOWNSTALL_GITHUB_API_BASE)/repos/$RepoOwner/$RepoName/releases/latest"
-        $ApiHeaders = @{ Accept = "application/vnd.github.v3+json" }
-        if ($env:GITHUB_TOKEN) {
-          $ApiHeaders.Add("Authorization", "Bearer $($env:GITHUB_TOKEN)")
-        }
-        $ReleaseData = Invoke-RestMethod -Uri $ApiUrl -Headers $ApiHeaders -TimeoutSec 30 -ErrorAction SilentlyContinue
-        $TargetAsset = $ReleaseData.assets | Where-Object { $_.name -like $SoftwareItem.SearchPattern } | Select-Object -First 1
-        if ($TargetAsset) {
-          $DownloadLink = $TargetAsset.browser_download_url
-          $LinkFileName = $TargetAsset.name
-        }
-        else {
-          Write-Warning "'$($SoftwareItem.SoftwareName)': no release asset matches '$($SoftwareItem.SearchPattern)' (or GitHub API request failed)."
-          $DownloadLink = $Null
-        }
-      }
-      else {
-        # Force strictly to string to prevent array injection
-        if (-not ([string]$AbsUrl = Get-AbsoluteUri -DownloadUrl $DownloadUrl)) {
-          return
-        }
-        $DownloadUrl = $AbsUrl
-        $DownloadLink = $DownloadUrl
-        $SkipCheck = if ($PSVersionTable.PSVersion.Major -ge 6) {
-          @{ SkipCertificateCheck = $true }
-        }
-        else {
-          @{}
-        }
-
-        $WebResponse = Invoke-WebRequest -Uri $DownloadUrl -UseBasicParsing -DisableKeepAlive -UserAgent $Global:UserAgent -TimeoutSec 30 @SkipCheck -ErrorAction SilentlyContinue
-        $Pattern = if ($SoftwareItem.SoftwareName -eq "imagine") {
-          "*download.php?arch=x64&unicode=1&full=0&setup=1*"
-        }
-        else {
-          $SoftwareItem.SearchPattern
-        }
-        $FoundLinks = @($WebResponse.links.href | Where-Object { $_ -like $Pattern })
-
-        if ($FoundLinks.Count -gt 0) {
-          $DownloadLink = [string]$FoundLinks[0]
-          if ($SoftwareItem.SoftwareName -eq "vvoddpu" -and $FoundLinks[0] -like "*0.zip") {
-            $DownloadLink = [string]$FoundLinks[1]
-          }
-          if ($SoftwareItem.SoftwareName -eq "victoria") {
-            $DownloadLink = [string]$FoundLinks[1].Substring($FoundLinks[1].LastIndexOf("https:"))
-          }
-
-          if (-not $DownloadLink.StartsWith("http")) {
-            if ($DownloadLink.Contains("/")) {
-              $DownloadLink = if ($DownloadLink.StartsWith("/")) {
-                $DownloadUrl.Substring(0, $DownloadUrl.IndexOf("/", 8)) + $DownloadLink
-              }
-              else {
-                $DownloadUrl.Substring(0, $DownloadUrl.IndexOf("/", 8) + 1) + $DownloadLink
-              }
-            }
-            else {
-              $DownloadLink = $DownloadUrl + $DownloadLink
-            }
-          }
-        }
-        elseif ($DownloadLink -match '//github\.com/') {
-          $DownloadLink = $Null
-        }
-
-        if ($DownloadLink) {
-          # Strip query-style suffixes (e.g. "?x=1" or "&download=true") from the file name
-          $LinkFileName = ($DownloadLink | Split-Path -Leaf) -replace "[?&].*$", "" -replace "%20", " "
-        }
-        if ($SoftwareItem.SoftwareName -eq "imagine" -and $FoundLinks.Count -gt 0) {
-          $Ver = ($FoundLinks[0] -split "version=")[1]
-          $LinkFileName = "Imagine_${Ver}_x64_Unicode.exe"
-        }
-        if ($SoftwareItem.SoftwareName -eq "cloudflare_warp" -and $LinkFileName) {
-          $LinkFileName = "cloudflare_warp_$LinkFileName.msi"
-        }
+      catch {
+        Write-Warning "'$($SoftwareItem.SoftwareName)': failed to resolve download link: $($_.Exception.Message)"
+        $Resolved = @{ Link = $Null; FileName = $CurrentFileName }
       }
 
+      $DownloadLink = $Resolved.Link
       if ($SoftwareItem.SoftwareName -eq "platelschik_eaes" -and $DownloadLink) {
-        $DownloadLink = $DownloadLink.Replace(" ", "%20" )
+        $DownloadLink = $DownloadLink.Replace(" ", "%20")
       }
-
-      # Download Logic
-      if ($LinkFileName -and $DownloadLink -and ($CurrentFileName -ne $LinkFileName -or (Test-FileUpdateRequired -LocalFilePath "$FilePath\$CurrentFileName" -DownloadUrl $DownloadLink))) {
-        Write-Warning "+$LinkFileName"
-        if (-not (Test-Path $FilePath)) {
-          $Null = New-Item $FilePath -ItemType Directory
-        }
-
-        try {
-          Start-DownloadWithProgress -Uri $DownloadLink -OutFile (Join-Path $FilePath $LinkFileName) -SoftwareName $SoftwareItem.SoftwareName
-        }
-        catch {
-          Write-Warning "$CurrentFileName - Error: $($_.Exception.Message)"
-          $LinkFileName = $Null # Reset so it doesn't try to install a failed download
-        }
-
-        if ($LinkFileName -and $CurrentFileName -and ($CurrentFileName -ne $LinkFileName)) {
-          Write-Warning "-$CurrentFileName deleted!"
-          Remove-Item -Path (Join-Path $FilePath $CurrentFileName) -Force -Recurse -ErrorAction SilentlyContinue
-        }
-      }
-      elseif (-not $LinkFileName) {
-        Write-Warning "'$($SoftwareItem.SoftwareName)': file name not resolved, nothing to download."
-      }
+      $LinkFileName = Sync-SoftwareFile -SoftwareItem $SoftwareItem -FilePath $FilePath -CurrentFileName $CurrentFileName -FileName $Resolved.FileName -Link $DownloadLink
     }
 
-    # Install Phase (With protection against empty filenames)
-    if (-not $DownloadOnly) {
-      if ([string]::IsNullOrWhiteSpace($LinkFileName)) {
-        Write-Warning "Skipping installation of '$($SoftwareItem.SoftwareName)': File not found locally and download failed/unavailable."
-      }
-      else {
-        Install-SoftwarePackage -SoftwareItem $SoftwareItem -FilePath $FilePath -FileName $LinkFileName
-      }
+    # Install phase (with protection against empty filenames)
+    if ($DownloadOnly) {
+      return
+    }
+    if ([string]::IsNullOrWhiteSpace($LinkFileName)) {
+      Write-Warning "Skipping installation of '$($SoftwareItem.SoftwareName)': File not found locally and download failed/unavailable."
+    }
+    else {
+      Install-SoftwarePackage -SoftwareItem $SoftwareItem -FilePath $FilePath -FileName $LinkFileName
     }
   }
 }
@@ -1083,13 +1180,6 @@ process {
   [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
   # Disable default progress bars for all native commands
   $ProgressPreference = "SilentlyContinue"
-  # OS-level resolution of special folders
-  $CommonPrograms = [Environment]::GetFolderPath([Environment+SpecialFolder]::CommonPrograms)
-  $CommonDesktop = [Environment]::GetFolderPath([Environment+SpecialFolder]::CommonDesktopDirectory)
-  $ProgramFiles = [Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFiles)
-  $ProgramFilesX86 = [Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFilesX86)
-  $LocalAppData = [Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)
-  $TempPath = [System.IO.Path]::GetTempPath()
 
   if ($DownloadOnly -and $InstallOnly) {
     Write-Warning "ok, do nothing!"
@@ -1101,22 +1191,16 @@ process {
   $Script:AllFiles = @(Get-ChildItem -Path $PSScriptRoot -Recurse -Force -File -ErrorAction Ignore)
   $Script:AllDirs = @(Get-ChildItem -Path $PSScriptRoot -Recurse -Force -Directory -ErrorAction Ignore)
 
-  $CheckDomain = if ($env:DOWNSTALL_CHECK_DOMAIN) {
-    $env:DOWNSTALL_CHECK_DOMAIN
-  }
-  else {
-    "google.com"
-  }
+  $CheckDomain = if ($env:DOWNSTALL_CHECK_DOMAIN) { $env:DOWNSTALL_CHECK_DOMAIN } else { "google.com" }
   while (-not $InstallOnly -and -not ([System.Net.Dns]::GetHostAddresses($CheckDomain))) {
     $InstallOnly = $true
     Write-Warning "Internet is missing, -InstallOnly activated"
   }
 
-  $Files = "soft.json", "soft+.json"
-  $SoftwareList = foreach ($FileName in $Files) {
-    $FilePath = Join-Path $PSScriptRoot $FileName
-    if (Test-Path $FilePath) {
-      Get-Content -Path $FilePath -Raw | ConvertFrom-Json
+  $SoftwareList = foreach ($FileName in "soft.json", "soft+.json") {
+    $JsonPath = Join-Path $PSScriptRoot $FileName
+    if (Test-Path $JsonPath) {
+      Get-Content -Path $JsonPath -Raw | ConvertFrom-Json
     }
     elseif ($FileName -eq "soft.json") {
       Write-Warning "$FileName is missing"
